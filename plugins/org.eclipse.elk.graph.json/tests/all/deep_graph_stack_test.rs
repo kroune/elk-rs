@@ -10,12 +10,12 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use org_eclipse_elk_core::org::eclipse::elk::core::graph_layout_engine::IGraphLayoutEngine;
-use org_eclipse_elk_core::org::eclipse::elk::core::options::core_options::CoreOptions;
 use org_eclipse_elk_core::org::eclipse::elk::core::options::HierarchyHandling;
+use org_eclipse_elk_core::org::eclipse::elk::core::options::core_options::CoreOptions;
 use org_eclipse_elk_core::org::eclipse::elk::core::recursive_graph_layout_engine::RecursiveGraphLayoutEngine;
 use org_eclipse_elk_core::org::eclipse::elk::core::util::BasicProgressMonitor;
-use org_eclipse_elk_graph::org::eclipse::elk::graph::util::ElkGraphUtil;
 use org_eclipse_elk_graph::org::eclipse::elk::graph::ElkConnectableShapeRef;
+use org_eclipse_elk_graph::org::eclipse::elk::graph::util::ElkGraphUtil;
 use org_eclipse_elk_graph_json::org::eclipse::elk::graph::json::layout_api::{
     ensure_initialized, layout_json,
 };
@@ -225,6 +225,34 @@ fn long_chains_lay_out_on_a_small_stack() {
         let result = lay_out_json(chain_json(algorithm, options, 3 * DEPTH));
         assert!(result.is_ok(), "{algorithm}{options}: {result:?}");
     }
+}
+
+#[test]
+fn long_edge_dummy_chains_lay_out_on_a_small_stack() {
+    let count = 3 * DEPTH;
+    let children: Vec<String> = (0..count)
+        .map(|i| format!(r#"{{"id":"n{i}","width":10,"height":10}}"#))
+        .collect();
+    let mut edges: Vec<String> = (1..count)
+        .map(|i| {
+            format!(
+                r#"{{"id":"e{i}","sources":["n{}"],"targets":["n{i}"]}}"#,
+                i - 1
+            )
+        })
+        .collect();
+    edges.push(format!(
+        r#"{{"id":"long","sources":["n0"],"targets":["n{}"]}}"#,
+        count - 1
+    ));
+    let graph = format!(
+        r#"{{"id":"g","layoutOptions":{{"elk.algorithm":"layered","elk.layered.nodePlacement.strategy":"LINEAR_SEGMENTS"}},"children":[{}],"edges":[{}]}}"#,
+        children.join(","),
+        edges.join(",")
+    );
+
+    let result = lay_out_json(graph);
+    assert!(result.is_ok(), "{result:?}");
 }
 
 /// A ladder with two nodes on each level and edges from both nodes of a level to both of the

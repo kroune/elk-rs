@@ -16,7 +16,6 @@ use crate::org::eclipse::elk::alg::layered::options::{
     GraphProperties, InternalProperties, LayeredOptions, Spacings,
 };
 use crate::org::eclipse::elk::alg::layered::LayeredPhases;
-use org_eclipse_elk_graph::org::eclipse::elk::graph::util::ensure_sufficient_stack;
 
 static HIERARCHY_PROCESSING_ADDITIONS: LazyLock<
     LayoutProcessorConfiguration<LayeredPhases, LGraph>,
@@ -310,37 +309,40 @@ impl LinearSegmentsNodePlacer {
         let _ = monitor;
     }
 
-    fn fill_segment(node: &LNodeRef, segment: &mut LinearSegment) -> bool {
-        if node_id(node) >= 0 {
-            return false;
-        }
+    fn fill_segment(root: &LNodeRef, segment: &mut LinearSegment) -> bool {
+        // Use an explicit stack: long dummy chains overflow the fixed WASM call stack.
+        let mut pending = vec![root.clone()];
+        'node_walk: while let Some(node) = pending.pop() {
+            if node_id(&node) >= 0 {
+                continue;
+            }
 
-        set_node_id(node, segment.id as i32);
-        segment.nodes.push(node.clone());
+            set_node_id(&node, segment.id as i32);
+            segment.nodes.push(node.clone());
 
-        let node_type = node
-            .lock().node_type();
-        segment.node_type = node_type;
+            let node_type = node.lock().node_type();
+            segment.node_type = node_type;
 
-        if matches!(node_type, NodeType::LongEdge | NodeType::NorthSouthPort) {
-            let ports = node
-                .lock().ports().clone();
-            for source_port in ports {
-                let successors = source_port
-                    .lock().successor_ports();
-                for target_port in successors {
-                    let target_node = target_port
-                        .lock().node();
-                    let Some(target_node) = target_node else {
-                        continue;
-                    };
-                    let target_type = target_node
-                        .lock().node_type();
-                    if !same_layer(node, &target_node)
-                        && matches!(target_type, NodeType::LongEdge | NodeType::NorthSouthPort)
-                        && ensure_sufficient_stack(|| Self::fill_segment(&target_node, segment))
-                    {
-                        return true;
+            if matches!(node_type, NodeType::LongEdge | NodeType::NorthSouthPort) {
+                let ports = node.lock().ports().clone();
+                for source_port in ports {
+                    let successors = source_port.lock().successor_ports();
+                    for target_port in successors {
+                        let target_node = target_port.lock().node();
+                        let Some(target_node) = target_node else {
+                            continue;
+                        };
+                        let target_type = target_node.lock().node_type();
+                        if !same_layer(&node, &target_node)
+                            && matches!(target_type, NodeType::LongEdge | NodeType::NorthSouthPort)
+                            && node_id(&target_node) < 0
+                        {
+                            // The recursive walk returns immediately after its first successful
+                            // successor, so successors already queued here must not be visited.
+                            pending.clear();
+                            pending.push(target_node);
+                            continue 'node_walk;
+                        }
                     }
                 }
             }
@@ -440,7 +442,7 @@ impl LinearSegmentsNodePlacer {
             while self.merge_regions(graph, &spacings) {}
 
             for index in 0..self.linear_segments.len() {
-                let region_idx = region_index(&self.linear_segments, index);
+                let region_idx = region_index(&mut self.linear_segments, index);
                 let deflection = self.linear_segments[region_idx].deflection;
                 if deflection != 0.0 {
                     for node in self.linear_segments[index].nodes.iter() {
@@ -634,9 +636,9 @@ impl LinearSegmentsNodePlacer {
             }
             let mut iter = nodes.into_iter();
             let mut node1 = iter.next().unwrap();
-            let mut region1 = region_index(&self.linear_segments, node_id(&node1).max(0) as usize);
+            let mut region1 = region_index(&mut self.linear_segments, node_id(&node1).max(0) as usize);
             for node2 in iter {
-                let region2 = region_index(&self.linear_segments, node_id(&node2).max(0) as usize);
+                let region2 = region_index(&mut self.linear_segments, node_id(&node2).max(0) as usize);
                 if region1 != region2 {
                     let spacing = spacings.get_vertical_spacing(&node1, &node2);
                     let s = self.sync.as_ref().unwrap();
@@ -676,8 +678,13 @@ impl LinearSegmentsNodePlacer {
             .spacings
             .as_ref()
             .expect("spacings required for post processing");
-        let _ = graph;
+        let layer_nodes: FxHashMap<usize, Vec<LNodeRef>> = graph
+            .layers()
+            .into_iter()
+            .map(|layer| (Arc::as_ptr(&layer) as usize, layer.lock().nodes().clone()))
+            .collect();
 
+        let empty_layer = Vec::new();
         for segment in &self.linear_segments {
             // Java starts the three minimums at `Integer.MAX_VALUE`.
             let mut min_room_above = f64::from(i32::MAX);
@@ -686,12 +693,10 @@ impl LinearSegmentsNodePlacer {
             for node in &segment.nodes {
                 let index = node_index(node);
                 let layer_nodes = node
-                    .lock().layer()
-                    .map(|layer| {
-                        let layer_guard = layer.lock();
-                        layer_guard.nodes().clone()
-                    })
-                    .unwrap_or_default();
+                    .lock()
+                    .layer()
+                    .and_then(|layer| layer_nodes.get(&(Arc::as_ptr(&layer) as usize)))
+                    .unwrap_or(&empty_layer);
 
                 let s = self.sync.as_ref().unwrap();
                 let room_above = if index > 0 && index <= layer_nodes.len() {
@@ -851,12 +856,18 @@ impl ILayoutPhase<LayeredPhases, LGraph> for LinearSegmentsNodePlacer {
     }
 }
 
-fn region_index(segments: &[LinearSegment], index: usize) -> usize {
+fn region_index(segments: &mut [LinearSegment], index: usize) -> usize {
+    // Find the root first, then compress every link traversed from the requested segment.
+    let mut root = index;
+    while let Some(next) = segments[root].ref_segment {
+        root = next;
+    }
     let mut current = index;
     while let Some(next) = segments[current].ref_segment {
+        segments[current].ref_segment = Some(root);
         current = next;
     }
-    current
+    root
 }
 
 fn node_id(node: &LNodeRef) -> i32 {
@@ -939,4 +950,25 @@ fn port_position_y_a(sync: &ArenaSync, node: &LNodeRef, port: &LPortRef) -> f64 
     let port_pos = sync.arena().port_pos(pid).y;
     let anchor = sync.arena().port_anchor(pid).y;
     node_pos + port_pos + anchor
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LinearSegment, region_index};
+
+    #[test]
+    fn region_index_compresses_the_whole_parent_chain() {
+        let mut segments: Vec<LinearSegment> = (0..6).map(LinearSegment::new).collect();
+        for index in 1..segments.len() {
+            segments[index].ref_segment = Some(index - 1);
+        }
+
+        let last = segments.len() - 1;
+        assert_eq!(region_index(&mut segments, last), 0);
+        for segment in &segments[1..] {
+            assert_eq!(segment.ref_segment, Some(0));
+        }
+        assert_eq!(region_index(&mut segments, 0), 0);
+        assert_eq!(segments[0].ref_segment, None);
+    }
 }
