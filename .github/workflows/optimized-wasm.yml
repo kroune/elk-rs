@@ -1,0 +1,41 @@
+name: optimized-wasm
+
+on:
+  push:
+    paths:
+      - .github/workflows/optimized-wasm.yml
+      - plugins/org.eclipse.elk.alg.layered/**
+      - plugins/org.eclipse.elk.graph.json/**
+      - plugins/org.eclipse.elk.js/**
+      - plugins/org.eclipse.elk.wasm/**
+      - rust-toolchain.toml
+  workflow_dispatch:
+
+jobs:
+  verify-and-build:
+    runs-on: ubuntu-latest
+    env:
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - id: pins
+        name: Read the pinned Rust version
+        run: echo "rust=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.pins.outputs.rust }}
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - name: Install wasm-pack
+        run: cargo install wasm-pack --version 0.15.2 --locked
+      - name: Run tests and clippy
+        run: sh scripts/run_fast_checks.sh
+      - name: Build browser WASM
+        run: sh plugins/org.eclipse.elk.js/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: optimized-elk-wasm
+          path: plugins/org.eclipse.elk.js/dist/wasm/
+          if-no-files-found: error
