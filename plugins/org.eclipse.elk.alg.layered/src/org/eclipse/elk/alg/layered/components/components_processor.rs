@@ -1,5 +1,5 @@
-use std::cmp::Ordering;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use org_eclipse_elk_core::org::eclipse::elk::core::math::elk_math::ElkMath;
@@ -26,7 +26,6 @@ use crate::org::eclipse::elk::alg::layered::graph::{
 use crate::org::eclipse::elk::alg::layered::options::{
     GraphProperties, InternalProperties, LayeredOptions,
 };
-use org_eclipse_elk_graph::org::eclipse::elk::graph::util::ensure_sufficient_stack;
 
 #[derive(Default)]
 pub struct ComponentsProcessor;
@@ -97,8 +96,7 @@ impl ComponentsProcessor {
             {
                 let node_guard = node.lock();
                 if node_guard.node_type() == NodeType::ExternalPort {
-                    ext_port_side[i] =
-                        node_guard.get_property(InternalProperties::EXT_PORT_SIDE);
+                    ext_port_side[i] = node_guard.get_property(InternalProperties::EXT_PORT_SIDE);
                 }
                 for port in node_guard.ports() {
                     {
@@ -108,12 +106,14 @@ impl ComponentsProcessor {
                                 let e = edge.lock();
                                 // An edge may connect `port` with itself. That port is locked
                                 // already and leads back to this node, so there is nothing to add.
-                                e.source()
-                                    .filter(|p| !Arc::ptr_eq(p, port))
-                                    .and_then(|p| { let pg = p.lock(); pg.node() })
+                                e.source().filter(|p| !Arc::ptr_eq(p, port)).and_then(|p| {
+                                    let pg = p.lock();
+                                    pg.node()
+                                })
                             };
                             if let Some(src_node) = src_node {
-                                if let Some(&j) = ptr_to_idx.get(&(Arc::as_ptr(&src_node) as usize)) {
+                                if let Some(&j) = ptr_to_idx.get(&(Arc::as_ptr(&src_node) as usize))
+                                {
                                     adjacency[i].push(j);
                                 }
                             }
@@ -121,12 +121,14 @@ impl ComponentsProcessor {
                         for edge in port_guard.outgoing_edges() {
                             let tgt_node = {
                                 let e = edge.lock();
-                                e.target()
-                                    .filter(|p| !Arc::ptr_eq(p, port))
-                                    .and_then(|p| { let pg = p.lock(); pg.node() })
+                                e.target().filter(|p| !Arc::ptr_eq(p, port)).and_then(|p| {
+                                    let pg = p.lock();
+                                    pg.node()
+                                })
                             };
                             if let Some(tgt_node) = tgt_node {
-                                if let Some(&j) = ptr_to_idx.get(&(Arc::as_ptr(&tgt_node) as usize)) {
+                                if let Some(&j) = ptr_to_idx.get(&(Arc::as_ptr(&tgt_node) as usize))
+                                {
                                     adjacency[i].push(j);
                                 }
                             }
@@ -264,7 +266,7 @@ impl ComponentsProcessor {
         combine_simple_row(components, target);
     }
 
-    /// Lock-free recursive DFS over pre-built adjacency list.
+    /// Lock-free iterative DFS over pre-built adjacency list.
     fn dfs_flat(
         idx: usize,
         adjacency: &[Vec<usize>],
@@ -273,27 +275,22 @@ impl ComponentsProcessor {
         component: &mut Vec<usize>,
         ext_port_sides: &mut EnumSet<PortSide>,
     ) {
-        if visited[idx] {
-            return;
-        }
-        visited[idx] = true;
-        component.push(idx);
+        let mut pending = vec![idx];
+        while let Some(current) = pending.pop() {
+            if visited[current] {
+                continue;
+            }
+            visited[current] = true;
+            component.push(current);
 
-        if let Some(side) = ext_port_side[idx] {
-            ext_port_sides.insert(side);
-        }
+            if let Some(side) = ext_port_side[current] {
+                ext_port_sides.insert(side);
+            }
 
-        for &neighbor in &adjacency[idx] {
-            ensure_sufficient_stack(|| {
-                Self::dfs_flat(
-                    neighbor,
-                    adjacency,
-                    ext_port_side,
-                    visited,
-                    component,
-                    ext_port_sides,
-                )
-            });
+            // Preserve the recursive implementation's adjacency order.
+            for &neighbor in adjacency[current].iter().rev() {
+                pending.push(neighbor);
+            }
         }
     }
 }
@@ -424,7 +421,8 @@ fn combine_component_group(components: &[LGraphRef], target: &LGraphRef) {
 
     let component_spacing = {
         let component_guard = components.first().unwrap().lock();
-        component_guard.get_property(LayeredOptions::SPACING_COMPONENT_COMPONENT)
+        component_guard
+            .get_property(LayeredOptions::SPACING_COMPONENT_COMPONENT)
             .unwrap_or(20.0)
     };
 
@@ -478,13 +476,15 @@ fn combine_component_group_model_order(components: &[LGraphRef], target: &LGraph
 
     let component_spacing = {
         let component_guard = components.first().unwrap().lock();
-        component_guard.get_property(LayeredOptions::SPACING_COMPONENT_COMPONENT)
+        component_guard
+            .get_property(LayeredOptions::SPACING_COMPONENT_COMPONENT)
             .unwrap_or(20.0)
     };
 
     let direction = {
         let target_guard = target.lock();
-        target_guard.get_property(CoreOptions::DIRECTION)
+        target_guard
+            .get_property(CoreOptions::DIRECTION)
             .unwrap_or(Direction::Right)
     };
 
@@ -755,7 +755,8 @@ fn place_components_in_rows_group(components: &[LGraphRef], spacing: f64) -> KVe
 
     let aspect_ratio = {
         let component_guard = components.first().unwrap().lock();
-        component_guard.get_property(LayeredOptions::ASPECT_RATIO)
+        component_guard
+            .get_property(LayeredOptions::ASPECT_RATIO)
             .unwrap_or(LayeredOptions::ASPECT_RATIO_DEFAULT)
     };
     max_row_width = java_max(max_row_width, row_width_for_area(total_area, aspect_ratio));
@@ -864,7 +865,8 @@ fn place_components_in_rows_model_order(
             .as_ref()
             .map(|last| {
                 let guard = last.lock();
-                guard.get_property(InternalProperties::EXT_PORT_CONNECTIONS)
+                guard
+                    .get_property(InternalProperties::EXT_PORT_CONNECTIONS)
                     .is_some_and(|ports| ports.contains(&PortSide::East))
             })
             .unwrap_or(false);
@@ -969,7 +971,8 @@ fn max_of(values: &[f64]) -> f64 {
 fn sort_components_by_priority(components: &mut [LGraphRef], target: &LGraphRef) {
     let consider_model_order = {
         let target_guard = target.lock();
-        target_guard.get_property(LayeredOptions::CONSIDER_MODEL_ORDER_COMPONENTS)
+        target_guard
+            .get_property(LayeredOptions::CONSIDER_MODEL_ORDER_COMPONENTS)
             .unwrap_or(ComponentOrderingStrategy::None)
     };
 
@@ -1220,7 +1223,10 @@ mod tests {
         let aspect_ratio = LayeredOptions::ASPECT_RATIO_DEFAULT;
         assert_eq!(aspect_ratio, 1.600_000_023_841_858);
         let row_width = row_width_for_area(total_area, aspect_ratio);
-        assert_eq!(row_width, f64::from(total_area.sqrt() as f32) * aspect_ratio);
+        assert_eq!(
+            row_width,
+            f64::from(total_area.sqrt() as f32) * aspect_ratio
+        );
         assert_ne!(row_width, total_area.sqrt() * aspect_ratio);
         assert_ne!(row_width, total_area.sqrt() * 1.6);
     }
@@ -1288,5 +1294,35 @@ mod tests {
         ComponentsProcessor::new().combine(&[source], &target);
         let size = *target.lock().size_ref();
         assert_eq!((size.x, size.y), (-20.0, 0.0));
+    }
+
+    #[test]
+    fn dfs_flat_handles_deep_chains_in_adjacency_order() {
+        use super::{ComponentsProcessor, EnumSet, PortSide};
+        let count = 100_000;
+        let adjacency: Vec<Vec<usize>> = (0..count)
+            .map(|index| {
+                if index + 1 < count {
+                    vec![index + 1]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let ext_port_side: Vec<Option<PortSide>> = vec![None; count];
+        let mut visited = vec![false; count];
+        let mut component = Vec::with_capacity(count);
+        let mut ext_port_sides = EnumSet::none_of();
+
+        ComponentsProcessor::dfs_flat(
+            0,
+            &adjacency,
+            &ext_port_side,
+            &mut visited,
+            &mut component,
+            &mut ext_port_sides,
+        );
+
+        assert_eq!(component, (0..count).collect::<Vec<_>>());
     }
 }

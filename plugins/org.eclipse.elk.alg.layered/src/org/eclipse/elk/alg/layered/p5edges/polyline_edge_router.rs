@@ -112,12 +112,22 @@ static END_EDGE_LABEL_PROCESSING_ADDITIONS: LazyLock<
 
 pub struct PolylineEdgeRouter {
     created_junction_points: HashSet<KVector>,
+    geometry_only: bool,
 }
 
 impl PolylineEdgeRouter {
     pub fn new() -> Self {
         PolylineEdgeRouter {
             created_junction_points: HashSet::new(),
+            geometry_only: false,
+        }
+    }
+
+    /// Compute layer geometry without materializing edge routes or a second graph arena.
+    pub fn geometry_only() -> Self {
+        PolylineEdgeRouter {
+            created_junction_points: HashSet::new(),
+            geometry_only: true,
         }
     }
 
@@ -132,7 +142,13 @@ impl PolylineEdgeRouter {
         matches!(side, PortSide::West | PortSide::East)
     }
 
-    fn process_node(&mut self, node: &LNodeRef, layer_left_x_pos: f64, max_acceptable_x_diff: f64, sync: &ArenaSync) {
+    fn process_node(
+        &mut self,
+        node: &LNodeRef,
+        layer_left_x_pos: f64,
+        max_acceptable_x_diff: f64,
+        sync: &ArenaSync,
+    ) {
         let arena = sync.arena();
 
         // Use arena for node data
@@ -144,7 +160,10 @@ impl PolylineEdgeRouter {
                 0.0
             };
             let port_ids = arena.node_ports(nid);
-            let ports: Vec<_> = port_ids.iter().map(|&pid| sync.port_ref(pid).clone()).collect();
+            let ports: Vec<_> = port_ids
+                .iter()
+                .map(|&pid| sync.port_ref(pid).clone())
+                .collect();
             (
                 layer_left_x_pos + layer_size_x,
                 ports,
@@ -176,9 +195,8 @@ impl PolylineEdgeRouter {
                 } else {
                     port_guard.side()
                 };
-                let multi = port_guard.incoming_edges().len()
-                    + port_guard.outgoing_edges().len()
-                    > 1;
+                let multi =
+                    port_guard.incoming_edges().len() + port_guard.outgoing_edges().len() > 1;
                 let origin = if is_ns_port {
                     port_guard.get_property(InternalProperties::ORIGIN)
                 } else {
@@ -221,7 +239,11 @@ impl PolylineEdgeRouter {
                 let other_anchor_y = if let Some(eid) = sync.edge_id(&edge) {
                     let src_pid = arena.edge_source(eid);
                     let tgt_pid = arena.edge_target(eid);
-                    let other_pid = if sync.port_id(&port) == Some(src_pid) { tgt_pid } else { src_pid };
+                    let other_pid = if sync.port_id(&port) == Some(src_pid) {
+                        tgt_pid
+                    } else {
+                        src_pid
+                    };
                     arena.port_absolute_anchor(other_pid).y
                 } else {
                     let other_port = {
@@ -401,9 +423,7 @@ impl PolylineEdgeRouter {
         }
         let edges = node_guard.connected_edges();
         drop(node_guard);
-        edges.iter().any(|edge| {
-            edge.lock().is_in_layer_edge()
-        })
+        edges.iter().any(|edge| edge.lock().is_in_layer_edge())
     }
 }
 
@@ -430,8 +450,8 @@ impl ILayoutPhase<LayeredPhases, LGraph> for PolylineEdgeRouter {
         // NaN when both spacings are 0.
         let edge_space_fac = java_min(1.0, edge_spacing / node_spacing);
 
-        let sync = ArenaSync::from_lgraph_geometry_only(layered_graph);
-        let arena = sync.arena();
+        let sync =
+            (!self.geometry_only).then(|| ArenaSync::from_lgraph_geometry_only(layered_graph));
 
         let mut xpos = 0.0;
         let layers = layered_graph.layers().clone();
@@ -458,26 +478,29 @@ impl ILayoutPhase<LayeredPhases, LGraph> for PolylineEdgeRouter {
 
             for node in nodes {
                 // Use arena for node data
-                let (outgoing_edges, node_type) = if let Some(nid) = sync.node_id(&node) {
-                    let nt = arena.node_type(nid);
-                    // Collect outgoing edges from all ports
-                    let mut edges = Vec::new();
-                    for &pid in arena.node_ports(nid) {
-                        for &eid in arena.port_outgoing_edges(pid) {
-                            edges.push(sync.edge_ref(eid).clone());
+                let (outgoing_edges, node_type) =
+                    if let Some(nid) = sync.as_ref().and_then(|sync| sync.node_id(&node)) {
+                        let arena = sync.as_ref().unwrap().arena();
+                        let nt = arena.node_type(nid);
+                        // Collect outgoing edges from all ports
+                        let mut edges = Vec::new();
+                        for &pid in arena.node_ports(nid) {
+                            for &eid in arena.port_outgoing_edges(pid) {
+                                edges.push(sync.as_ref().unwrap().edge_ref(eid).clone());
+                            }
                         }
-                    }
-                    (edges, nt)
-                } else {
-                    let node_guard = node.lock();
-                    (node_guard.outgoing_edges(), node_guard.node_type())
-                };
+                        (edges, nt)
+                    } else {
+                        let node_guard = node.lock();
+                        (node_guard.outgoing_edges(), node_guard.node_type())
+                    };
 
                 let mut max_curr_output_y_diff: f64 = 0.0;
                 for edge in outgoing_edges {
                     // Use arena for edge source/target data
                     let (source_pos, source_side, target_pos, target_in_same_layer, is_self_loop) =
-                        if let Some(eid) = sync.edge_id(&edge) {
+                        if let Some(eid) = sync.as_ref().and_then(|sync| sync.edge_id(&edge)) {
+                            let arena = sync.as_ref().unwrap().arena();
                             let src_pid = arena.edge_source(eid);
                             let tgt_pid = arena.edge_target(eid);
                             if src_pid == tgt_pid {
@@ -490,7 +513,9 @@ impl ILayoutPhase<LayeredPhases, LGraph> for PolylineEdgeRouter {
                                 let tgt_node = arena.port_owner(tgt_pid);
                                 let tgt_layer = arena.node_layer_id(tgt_node);
                                 // Check same-layer by comparing with the current layer's arena ID
-                                let in_same_layer = if let Some(lid) = sync.node_id(&node)
+                                let in_same_layer = if let Some(lid) = sync
+                                    .as_ref()
+                                    .and_then(|sync| sync.node_id(&node))
                                     .map(|nid| arena.node_layer_id(nid))
                                 {
                                     !lid.is_none() && !tgt_layer.is_none() && lid == tgt_layer
@@ -535,11 +560,13 @@ impl ILayoutPhase<LayeredPhases, LGraph> for PolylineEdgeRouter {
 
                     if target_in_same_layer && !is_self_loop {
                         let y_diff = (source_pos - target_pos).abs();
-                        self.process_in_layer_edge(
-                            &edge,
-                            xpos,
-                            LAYER_SPACE_FAC * edge_space_fac * y_diff,
-                        );
+                        if !self.geometry_only {
+                            self.process_in_layer_edge(
+                                &edge,
+                                xpos,
+                                LAYER_SPACE_FAC * edge_space_fac * y_diff,
+                            );
+                        }
 
                         if source_side == PortSide::West {
                             max_curr_output_y_diff = java_max(max_curr_output_y_diff, 0.0);
@@ -555,8 +582,15 @@ impl ILayoutPhase<LayeredPhases, LGraph> for PolylineEdgeRouter {
                     | NodeType::Label
                     | NodeType::LongEdge
                     | NodeType::NorthSouthPort
-                    | NodeType::BreakingPoint => {
-                        self.process_node(&node, xpos, sloped_edge_zone_width, &sync);
+                    | NodeType::BreakingPoint
+                        if !self.geometry_only =>
+                    {
+                        self.process_node(
+                            &node,
+                            xpos,
+                            sloped_edge_zone_width,
+                            sync.as_ref().unwrap(),
+                        );
                     }
                     _ => {}
                 }

@@ -1746,8 +1746,9 @@ fn direction_variants() -> &'static [Direction] {
 }
 
 fn edge_routing_variants() -> &'static [EdgeRouting] {
-    static VARIANTS: [EdgeRouting; 4] = [
+    static VARIANTS: [EdgeRouting; 5] = [
         EdgeRouting::Undefined,
+        EdgeRouting::None,
         EdgeRouting::Polyline,
         EdgeRouting::Orthogonal,
         EdgeRouting::Splines,

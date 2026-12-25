@@ -1,11 +1,12 @@
+pub mod compact;
 pub mod components;
 pub mod compound;
 pub mod elk_layered;
 pub mod graph;
 pub mod graph_configurator;
-pub mod interactive_layered_graph_visitor;
 #[cfg(not(target_arch = "wasm32"))]
 mod independent_hierarchy;
+pub mod interactive_layered_graph_visitor;
 pub mod intermediate;
 pub mod layered_layout_provider;
 pub mod layered_phases;

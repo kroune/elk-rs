@@ -9,6 +9,10 @@ Versions correspond to the target ELK Java version (see `VERSIONING.md`).
 
 Three defects of elk-rs that the register of ELK Java and elkjs defects (`UPSTREAM_ISSUES.md` § 4.1) found. Graphs that are laid out keep their output; model parity stays at `1,989 / 1,989` with zero drift.
 
+### Changed
+
+- **Compact geometry-only layered layout for long-edge-heavy graphs**: Eligible flat `LAYER_SWEEP` / `LINEAR_SEGMENTS` graphs with `edgeRouting: NONE` now expand and lay out long-edge chains in contiguous arrays instead of allocating an `Arc` graph object per dummy. The implementation preserves layer ranks, randomized sweeps, crossing counts, placement iterations and output coordinates; graphs using other features keep the generic pipeline. Flat snapshots and iterative DFS also reduce generic-path memory use and avoid WASM stack overflow on deep graphs.
+
 ### Fixed
 
 - **`MIN_WIDTH` and `INTERACTIVE` layering of a cycle**: When the constraints leave a cycle for the layerer (for example a partition order against an edge that `MODEL_ORDER` cycle breaking keeps), the other layerers fail with `UnsupportedGraphException`, but these two did not finish. ELK Java and elkjs run out of memory. `MinWidthLayerer` now fails when it cannot place any node into an empty layer, and `InteractiveLayerer` when a node would move beyond the initial layers plus the number of nodes, which no graph without a cycle reaches.

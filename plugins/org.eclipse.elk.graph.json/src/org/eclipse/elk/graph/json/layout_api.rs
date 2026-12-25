@@ -451,7 +451,13 @@ fn reference_apply_global_options_recursive(element: &mut Value, global_opts: &M
 fn layout_imported_graph(
     shared: &Rc<RefCell<Value>>,
     defaults: &Rc<GlobalOptions>,
-) -> Result<(JsonImporter, org_eclipse_elk_graph::org::eclipse::elk::graph::ElkNodeRef), String> {
+) -> Result<
+    (
+        JsonImporter,
+        org_eclipse_elk_graph::org::eclipse::elk::graph::ElkNodeRef,
+    ),
+    String,
+> {
     let import = || {
         let mut importer = JsonImporter::new();
         let root = importer
@@ -559,6 +565,76 @@ fn layout_json_value_into(
     write_json_value_js(&mut *out, &output)
         .map_err(|err| format!("Failed to serialize JSON: {err}"))?;
     Ok(())
+}
+
+/// Run the same layout as [`layout_json_into`], but serialize only the root
+/// children's `id`, `x`, and `y` fields. This is intended for direct-edge
+/// renderers that do not need edge routes or other graph JSON.
+pub fn layout_positions_json_into(
+    graph_json: &str,
+    options_json: &str,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    ensure_initialized();
+    out.clear();
+    catch_layout(|| {
+        let input_value: Value = match serde_json::from_str(graph_json) {
+            Ok(value) => value,
+            Err(err) if err.to_string().starts_with("recursion limit exceeded") => {
+                let nesting = json_nesting_depth(graph_json.as_bytes());
+                if nesting > MAX_JSON_NESTING {
+                    return Err(format!(
+                        "Failed to parse graph JSON: nested {nesting} levels deep, more than {MAX_JSON_NESTING}"
+                    ));
+                }
+                let stack = STACK_FOR_DEEP_JSON_BASE + nesting * STACK_PER_JSON_NESTING;
+                return run_on_new_stack(stack, || {
+                    let mut deserializer = serde_json::Deserializer::from_str(graph_json);
+                    deserializer.disable_recursion_limit();
+                    let input = Value::deserialize(&mut deserializer)
+                        .and_then(|value| deserializer.end().map(|()| value))
+                        .map_err(|err| format!("Failed to parse graph JSON: {err}"))?;
+                    write_positions_json(layout_value(input, options_json)?, out)
+                });
+            }
+            Err(err) => return Err(format!("Failed to parse graph JSON: {err}")),
+        };
+        let defaults = Rc::new(GlobalOptions::parse(options_json)?);
+        let shared = Rc::new(RefCell::new(input_value));
+        let (mut importer, root) = layout_imported_graph(&shared, &defaults)?;
+        if defaults.is_empty()
+            && importer
+                .try_transfer_and_serialize_positions_into(&root, out)
+                .map_err(|err| format!("{err}"))?
+        {
+            return Ok(());
+        }
+        defaults.materialize(&mut shared.borrow_mut());
+        importer
+            .transfer_layout(&root)
+            .map_err(|err| format!("{err}"))?;
+        let output = std::mem::take(&mut *shared.borrow_mut());
+        write_positions_json(output, out)
+    })
+}
+
+fn write_positions_json(root: Value, out: &mut Vec<u8>) -> Result<(), String> {
+    let children = root
+        .get("children")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Layout result has no children array".to_owned())?;
+    let positions: Vec<Value> = children
+        .iter()
+        .map(|node| {
+            json!({
+                "id": node.get("id").cloned().unwrap_or(Value::Null),
+                "x": node.get("x").cloned().unwrap_or(Value::Null),
+                "y": node.get("y").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    write_json_value_js(out, &Value::Array(positions))
+        .map_err(|err| format!("Failed to serialize positions JSON: {err}"))
 }
 
 /// Nesting levels of JSON objects and arrays that a graph may have. A level of the hierarchy of a
@@ -871,17 +947,23 @@ mod tests {
     fn sibling_graph_with_size(nodes_per_branch: usize) -> Value {
         let mut branches = Vec::new();
         for i in 0..4 {
-            let children: Vec<_> = (0..nodes_per_branch).map(|j|
-                json!({"id": format!("n{i}-{j}"), "width": 24, "height": 15})
-            ).collect();
-            let mut edges: Vec<_> = (1..nodes_per_branch).map(|j| json!({
-                "id": format!("e{i}-{j}"), "sources": [format!("n{i}-{}", j-1)],
-                "targets": [format!("n{i}-{j}")]
-            })).collect();
+            let children: Vec<_> = (0..nodes_per_branch)
+                .map(|j| json!({"id": format!("n{i}-{j}"), "width": 24, "height": 15}))
+                .collect();
+            let mut edges: Vec<_> = (1..nodes_per_branch)
+                .map(|j| {
+                    json!({
+                        "id": format!("e{i}-{j}"), "sources": [format!("n{i}-{}", j-1)],
+                        "targets": [format!("n{i}-{j}")]
+                    })
+                })
+                .collect();
             edges.push(json!({"id":format!("in{i}"),"sources":[format!("p{i}")],
                 "targets":[format!("n{i}-0")]}));
-            branches.push(json!({"id":format!("b{i}"), "children":children,"edges":edges,
-                "ports":[{"id":format!("p{i}"),"width":4,"height":6}]}));
+            branches.push(
+                json!({"id":format!("b{i}"), "children":children,"edges":edges,
+                "ports":[{"id":format!("p{i}"),"width":4,"height":6}]}),
+            );
         }
         json!({"id":"root", "children":branches,
             "edges":[{"id":"external","sources":["p0"],"targets":["p1"]}]})
@@ -899,8 +981,10 @@ mod tests {
             && std::thread::available_parallelism().map_or(1, usize::from) > 1
             && !std::env::vars_os().any(|(name, _)| {
                 let name = name.to_string_lossy();
-                name.starts_with("ELK_TRACE") || name.starts_with("ELK_DEBUG")
-                    || name == "ELK_RANDOM_TRACE" || name == "CROSSMIN_RANDOM_TRACE"
+                name.starts_with("ELK_TRACE")
+                    || name.starts_with("ELK_DEBUG")
+                    || name == "ELK_RANDOM_TRACE"
+                    || name == "CROSSMIN_RANDOM_TRACE"
             })
     }
 
@@ -917,14 +1001,20 @@ mod tests {
         let options = r#"{"elk.direction":"DOWN","elk.spacing.nodeNode":25}"#;
         let expected = eager_layout(graph.clone(), options).unwrap();
         assert_eq!(layout_value(graph.clone(), options).unwrap(), expected);
-        assert_eq!(layout_json(&graph.to_string(), options).unwrap(), expected.to_string());
+        assert_eq!(
+            layout_json(&graph.to_string(), options).unwrap(),
+            expected.to_string()
+        );
     }
 
     #[test]
     fn port_heavy_siblings_can_use_workers_below_the_node_threshold() {
         let _exclusive = HIERARCHY_TEST.lock().unwrap();
         let mut graph = sibling_graph_with_size(22);
-        assert_eq!(private_graph_outcome(&graph), PrivateGraphLayout::Sequential);
+        assert_eq!(
+            private_graph_outcome(&graph),
+            PrivateGraphLayout::Sequential
+        );
 
         for branch in graph["children"].as_array_mut().unwrap() {
             for node in branch["children"].as_array_mut().unwrap() {
@@ -948,15 +1038,18 @@ mod tests {
         );
 
         graph["children"][0]["layoutOptions"] = json!({"elk.scaleFactor":2});
-        assert_eq!(private_graph_outcome(&graph), PrivateGraphLayout::Sequential);
+        assert_eq!(
+            private_graph_outcome(&graph),
+            PrivateGraphLayout::Sequential
+        );
     }
 
     #[test]
     fn probing_a_private_graph_does_not_resolve_native_root_proxies() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use org_eclipse_elk_core::org::eclipse::elk::core::data::LayoutAlgorithmData;
         use org_eclipse_elk_core::org::eclipse::elk::core::options::CoreOptions;
         use org_eclipse_elk_graph::org::eclipse::elk::graph::properties::IPropertyValueProxy;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct ResolvedAlgorithmProxy(LayoutAlgorithmData, Arc<AtomicUsize>);
         impl IPropertyValueProxy for ResolvedAlgorithmProxy {
@@ -968,7 +1061,8 @@ mod tests {
 
         ensure_initialized();
         let algorithm = LayoutMetaDataService::get_instance()
-            .get_algorithm_data("org.eclipse.elk.layered").unwrap();
+            .get_algorithm_data("org.eclipse.elk.layered")
+            .unwrap();
         let count = |private| {
             let root = JsonImporter::new().transform(sibling_graph()).unwrap();
             let calls = Arc::new(AtomicUsize::new(0));
@@ -981,7 +1075,10 @@ mod tests {
             }
             let mut engine = RecursiveGraphLayoutEngine::new();
             if private {
-                assert_eq!(engine.layout_private_graph(&root), PrivateGraphLayout::Sequential);
+                assert_eq!(
+                    engine.layout_private_graph(&root),
+                    PrivateGraphLayout::Sequential
+                );
             } else {
                 engine.layout(&root, &mut BasicProgressMonitor::new());
             }
@@ -1001,11 +1098,16 @@ mod tests {
         }
         // The heavier third branch becomes ready first in the parallel queue.
         for j in 0..40 {
-            graph["children"][2]["children"].as_array_mut().unwrap()
+            graph["children"][2]["children"]
+                .as_array_mut()
+                .unwrap()
                 .push(json!({"id":format!("extra{j}"), "width":10, "height":15}));
         }
         if hierarchy_workers_available() {
-            assert_eq!(private_graph_outcome(&graph), PrivateGraphLayout::RetrySequentially);
+            assert_eq!(
+                private_graph_outcome(&graph),
+                PrivateGraphLayout::RetrySequentially
+            );
         }
         let expected = eager_layout(graph.clone(), "{}").unwrap_err();
         assert!(expected.contains("of edge ElkEdge \"e0-1\" "));
@@ -1023,7 +1125,10 @@ mod tests {
         ] {
             let mut graph = sibling_graph();
             graph["children"][1]["layoutOptions"] = options;
-            assert_eq!(private_graph_outcome(&graph), PrivateGraphLayout::Sequential);
+            assert_eq!(
+                private_graph_outcome(&graph),
+                PrivateGraphLayout::Sequential
+            );
             assert_eq!(layout_value(graph.clone(), "{}"), eager_layout(graph, "{}"));
         }
         let mut graph = sibling_graph();
@@ -1211,6 +1316,33 @@ mod tests {
             layout_value(json!({}), "invalid").unwrap_err(),
             layout_json("{}", "invalid").unwrap_err()
         );
+    }
+
+    #[test]
+    fn positions_json_matches_the_full_graph_children() {
+        let graph = json!({
+            "id":"root",
+            "children":[
+                {"id":"a","width":30.1,"height":20.3},
+                {"id":"b","width":40.5,"height":25.25}
+            ],
+            "edges":[{"id":"ab","sources":["a"],"targets":["b"]}]
+        });
+        let full = layout_json(&graph.to_string(), "{}").unwrap();
+        let full: Value = serde_json::from_str(&full).unwrap();
+        let mut out = Vec::new();
+        layout_positions_json_into(&graph.to_string(), "{}", &mut out).unwrap();
+        let positions: Value = serde_json::from_slice(&out).unwrap();
+        for (position, child) in positions
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(full["children"].as_array().unwrap())
+        {
+            assert_eq!(position["id"], child["id"]);
+            assert_eq!(position["x"], child["x"]);
+            assert_eq!(position["y"], child["y"]);
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
+use org_eclipse_elk_graph::org::eclipse::elk::graph::util::elk_mutex::Mutex;
 use std::fmt;
 use std::sync::{Arc, Weak};
-use org_eclipse_elk_graph::org::eclipse::elk::graph::util::elk_mutex::Mutex;
 
 use org_eclipse_elk_core::org::eclipse::elk::core::math::kvector::KVector;
 use org_eclipse_elk_core::org::eclipse::elk::core::options::port_side::PortSide;
@@ -83,6 +83,9 @@ impl NodeType {
     }
 }
 
+type PortSideIndices = [Option<Pair<usize, usize>>; 5];
+type JavaPortSideIndices = [Option<(usize, usize)>; 5];
+
 pub struct LNode {
     self_ref: Weak<Mutex<LNode>>,
     shape: LShape,
@@ -94,17 +97,19 @@ pub struct LNode {
     nested_graph: Option<LGraphRef>,
     margin: LMargin,
     padding: LPadding,
-    port_side_indices: Option<[Option<Pair<usize, usize>>; 5]>,
+    port_side_indices: Option<Box<PortSideIndices>>,
     port_sides_cached: bool,
     cached_port_len: usize,
     /// Java `portSideIndices` as of the last `cache_port_sides()` call, indexed by side.
-    /// See `port_side_view_like_java`.
-    java_port_side_indices: [Option<(usize, usize)>; 5],
+    /// Two-port long-edge dummies compute this view directly instead of storing it.
+    java_port_side_indices: Option<Box<JavaPortSideIndices>>,
     /// Java `ElkGraphTransformer.getOriginIdentifier`: the identifier of the input node or port
     /// that the node comes from, after the identifiers of its ancestors (`root.n0`). Java reads
     /// it from the origin when it is needed; elk-rs keeps it because a layout can run on a
     /// thread that cannot reach the input graph.
     origin_identifier: Option<Box<str>>,
+    linear_segment_input_priority: i32,
+    linear_segment_output_priority: i32,
 }
 
 impl LNode {
@@ -124,8 +129,10 @@ impl LNode {
                 port_side_indices: None,
                 port_sides_cached: false,
                 cached_port_len: 0,
-                java_port_side_indices: [None; 5],
+                java_port_side_indices: None,
                 origin_identifier: None,
+                linear_segment_input_priority: i32::MIN,
+                linear_segment_output_priority: i32::MIN,
             })
         })
     }
@@ -194,8 +201,7 @@ impl LNode {
         if let Some(graph) = self.graph.as_ref().and_then(|graph| graph.upgrade()) {
             return Some(graph);
         }
-        self.layer()
-            .and_then(|layer| layer.lock().graph())
+        self.layer().and_then(|layer| layer.lock().graph())
     }
 
     pub fn set_graph(&mut self, graph: &LGraphRef) {
@@ -203,6 +209,18 @@ impl LNode {
             panic!("layer already assigned");
         }
         self.graph = Some(Arc::downgrade(graph));
+    }
+
+    pub(crate) fn linear_segment_priorities(&self) -> (i32, i32) {
+        (
+            self.linear_segment_input_priority,
+            self.linear_segment_output_priority,
+        )
+    }
+
+    pub(crate) fn set_linear_segment_priorities(&mut self, input: i32, output: i32) {
+        self.linear_segment_input_priority = input;
+        self.linear_segment_output_priority = output;
     }
 
     pub fn node_type(&self) -> NodeType {
@@ -281,8 +299,13 @@ impl LNode {
     /// `port_side_view` returns the ports that are on the side instead. Use this function
     /// where the Java result depends on the difference.
     pub fn port_side_view_like_java(&self, side: PortSide) -> Vec<LPortRef> {
-        let indices = if self.port_sides_cached {
+        let indices = if self.node_type == NodeType::LongEdge {
+            self.java_port_indices()
+        } else if self.port_sides_cached {
             self.java_port_side_indices
+                .as_deref()
+                .copied()
+                .unwrap_or_else(|| self.java_port_indices())
         } else {
             self.java_port_indices()
         };
@@ -394,7 +417,8 @@ impl LNode {
 
     pub fn border_to_content_area_coordinates(&mut self, horizontal: bool, vertical: bool) {
         let graph = self.graph().expect("node must be assigned to a graph");
-        let graph_guard = graph.lock();        let padding = graph_guard.padding_ref();
+        let graph_guard = graph.lock();
+        let padding = graph_guard.padding_ref();
         let offset = graph_guard.offset_ref();
         let pos = self.shape.position();
 
@@ -438,7 +462,8 @@ impl LNode {
     pub fn cache_port_sides(&mut self) {
         self.port_sides_cached = true;
         self.find_port_indices();
-        self.java_port_side_indices = self.java_port_indices();
+        self.java_port_side_indices =
+            (self.node_type != NodeType::LongEdge).then(|| Box::new(self.java_port_indices()));
     }
 
     /// Recomputes the index ranges of `port_side_view` for a node with cached port sides
@@ -457,8 +482,12 @@ impl LNode {
     fn find_port_indices(&mut self) {
         let mut indices: [Option<Pair<usize, usize>>; 5] = [const { None }; 5];
         self.cached_port_len = self.ports.len();
+        if self.node_type == NodeType::LongEdge {
+            self.port_side_indices = None;
+            return;
+        }
         if self.ports.is_empty() {
-            self.port_side_indices = Some(indices);
+            self.port_side_indices = Some(Box::new(indices));
             return;
         }
 
@@ -484,7 +513,11 @@ impl LNode {
             contiguous = false;
         }
         indices[current_side as usize] = Some(Pair::of(first_index, current_index));
-        self.port_side_indices = if contiguous { Some(indices) } else { None };
+        self.port_side_indices = if contiguous {
+            Some(Box::new(indices))
+        } else {
+            None
+        };
     }
 
     pub fn get_property<T: Clone + Send + Sync + 'static>(
@@ -537,7 +570,8 @@ impl LNode {
 
     pub fn in_layer_layout_unit(&self) -> Option<LNodeRef> {
         self.shape
-            .get_property(InternalProperties::IN_LAYER_LAYOUT_UNIT).and_then(|value| value.upgrade())
+            .get_property(InternalProperties::IN_LAYER_LAYOUT_UNIT)
+            .and_then(|value| value.upgrade())
     }
 
     pub fn in_layer_constraint(&self) -> InLayerConstraint {
@@ -547,11 +581,13 @@ impl LNode {
     }
 
     pub fn long_edge_source(&self) -> Option<LPortRef> {
-        self.shape.get_property(InternalProperties::LONG_EDGE_SOURCE)
+        self.shape
+            .get_property(InternalProperties::LONG_EDGE_SOURCE)
     }
 
     pub fn long_edge_target(&self) -> Option<LPortRef> {
-        self.shape.get_property(InternalProperties::LONG_EDGE_TARGET)
+        self.shape
+            .get_property(InternalProperties::LONG_EDGE_TARGET)
     }
 
     pub fn long_edge_has_label_dummies(&self) -> bool {
@@ -594,7 +630,6 @@ impl LNode {
                 .unwrap_or(false)
         })
     }
-
 }
 
 // A graph drops its nodes, and a node drops the graph nested in it: for a deep hierarchy, one call

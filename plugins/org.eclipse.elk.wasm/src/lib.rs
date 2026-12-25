@@ -27,8 +27,7 @@ mod wasm_alloc {
         32, 64, 128, 256, 512, 1024, 2048, 4096,
     ];
     const CLASS_ALIGNS: [usize; NUM_CLASSES] = [
-        8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
-        16, 16, 16, 16, 16, 16, 16, 16,
+        8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 16, 16, 16, 16, 16, 16, 16, 16,
     ];
     const CLASS_CAPS: [usize; NUM_CLASSES] = [
         // align <= 8
@@ -307,13 +306,45 @@ pub fn layout_json_io(graph_len: usize, options_len: usize) -> Result<usize, JsE
 
     let result = (|| -> Result<usize, JsError> {
         if total > in_buf.len() {
-            return Err(JsError::new("Input JSON length exceeds allocated IO buffer"));
+            return Err(JsError::new(
+                "Input JSON length exceeds allocated IO buffer",
+            ));
         }
         let graph_json = std::str::from_utf8(&in_buf[..graph_len])
             .map_err(|e| JsError::new(&format!("Invalid UTF-8 graph JSON: {e}")))?;
         let options_json = std::str::from_utf8(&in_buf[graph_len..total])
             .map_err(|e| JsError::new(&format!("Invalid UTF-8 options JSON: {e}")))?;
         layout_api::layout_json_into(graph_json, options_json, &mut out_buf)
+            .map_err(|e| JsError::new(&e))?;
+        Ok(out_buf.len())
+    })();
+
+    IO_IN.with(|inp| *inp.borrow_mut() = in_buf);
+    IO_OUT.with(|out| *out.borrow_mut() = out_buf);
+    result
+}
+
+/// Run the same layout as `layout_json_io`, but return only `{id, x, y}` for each root child.
+/// This avoids transferring and parsing a large graph when the renderer draws edges directly.
+#[wasm_bindgen]
+pub fn layout_positions_json_io(graph_len: usize, options_len: usize) -> Result<usize, JsError> {
+    let total = graph_len
+        .checked_add(options_len)
+        .ok_or_else(|| JsError::new("Input JSON length overflow"))?;
+    let in_buf = IO_IN.with(|inp| std::mem::take(&mut *inp.borrow_mut()));
+    let mut out_buf = IO_OUT.with(|out| std::mem::take(&mut *out.borrow_mut()));
+
+    let result = (|| -> Result<usize, JsError> {
+        if total > in_buf.len() {
+            return Err(JsError::new(
+                "Input JSON length exceeds allocated IO buffer",
+            ));
+        }
+        let graph_json = std::str::from_utf8(&in_buf[..graph_len])
+            .map_err(|e| JsError::new(&format!("Invalid UTF-8 graph JSON: {e}")))?;
+        let options_json = std::str::from_utf8(&in_buf[graph_len..total])
+            .map_err(|e| JsError::new(&format!("Invalid UTF-8 options JSON: {e}")))?;
+        layout_api::layout_positions_json_into(graph_json, options_json, &mut out_buf)
             .map_err(|e| JsError::new(&e))?;
         Ok(out_buf.len())
     })();

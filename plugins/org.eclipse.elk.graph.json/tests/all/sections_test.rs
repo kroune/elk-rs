@@ -328,8 +328,7 @@ fn export_preserves_forward_section_links_and_section_numbering() {
         }]
     }"#;
     let imported = ElkGraphJson::for_graph(graph).to_elk().unwrap();
-    let exported: Value =
-        serde_json::from_str(&ElkGraphJson::for_elk(imported).to_json()).unwrap();
+    let exported: Value = serde_json::from_str(&ElkGraphJson::for_elk(imported).to_json()).unwrap();
     let secs = exported["edges"][0]["sections"]
         .as_array()
         .expect("exported named sections");
@@ -365,4 +364,36 @@ fn export_preserves_forward_section_links_and_section_numbering() {
     assert_eq!(anon_secs[0]["outgoingSections"], serde_json::json!(["s1"]));
     assert_eq!(anon_secs[1]["id"], "s1");
     assert_eq!(anon_secs[1]["incomingSections"], serde_json::json!(["s0"]));
+}
+
+#[test]
+fn none_edge_routing_preserves_node_geometry_without_bendpoints() {
+    let graph = r#"{
+      "id": "root",
+      "layoutOptions": {
+        "elk.algorithm": "layered",
+        "elk.direction": "DOWN",
+        "elk.edgeRouting": "POLYLINE",
+        "elk.layered.crossingMinimization.strategy": "LAYER_SWEEP",
+        "elk.layered.nodePlacement.strategy": "LINEAR_SEGMENTS",
+        "elk.layered.thoroughness": "7"
+      },
+      "children": [
+        {"id": "0", "width": 20, "height": 20},
+        {"id": "1", "width": 20, "height": 20},
+        {"id": "2", "width": 20, "height": 20}
+      ],
+      "edges": [
+        {"id": "e0", "sources": ["0"], "targets": ["1"]},
+        {"id": "e1", "sources": ["1"], "targets": ["2"]},
+        {"id": "e2", "sources": ["0"], "targets": ["2"]}
+      ]
+    }"#;
+    let polyline: Value = serde_json::from_str(&layout_json(graph, "{}").unwrap()).unwrap();
+    let none: Value =
+        serde_json::from_str(&layout_json(&graph.replace("POLYLINE", "NONE"), "{}").unwrap())
+            .unwrap();
+
+    assert_eq!(polyline["children"], none["children"]);
+    assert!(!none.to_string().contains("bendPoints"));
 }

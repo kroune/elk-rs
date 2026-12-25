@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
+
 use org_eclipse_elk_core::org::eclipse::elk::core::alg::i_layout_processor::ILayoutProcessor;
 use org_eclipse_elk_core::org::eclipse::elk::core::math::kvector_chain::KVectorChain;
 use org_eclipse_elk_core::org::eclipse::elk::core::options::core_options::CoreOptions;
@@ -22,6 +24,11 @@ impl ILayoutProcessor<LGraph> for LongEdgeSplitter {
         monitor.begin("Edge splitting", 1.0);
 
         let layers = layered_graph.layers().clone();
+        let layer_indices: FxHashMap<usize, usize> = layers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| (Arc::as_ptr(layer) as usize, index))
+            .collect();
         if layers.len() <= 2 {
             monitor.done();
             return;
@@ -30,17 +37,14 @@ impl ILayoutProcessor<LGraph> for LongEdgeSplitter {
         for layer_index in 0..(layers.len() - 1) {
             let layer = layers[layer_index].clone();
             let next_layer = layers[layer_index + 1].clone();
-            let nodes = layer
-                .lock().nodes().clone();
+            let nodes = layer.lock().nodes().clone();
 
             for node in nodes {
-                let ports = node
-                    .lock().ports().clone();
+                let ports = node.lock().ports().clone();
                 for port in ports {
-                    let outgoing = port
-                        .lock().outgoing_edges().clone();
+                    let outgoing = port.lock().outgoing_edges().clone();
                     for edge in outgoing {
-                        let target_layer_index = target_layer_index(&edge, &layers);
+                        let target_layer_index = target_layer_index(&edge, &layer_indices);
                         if target_layer_index != layer_index
                             && target_layer_index != layer_index + 1
                         {
@@ -127,9 +131,7 @@ impl LongEdgeSplitter {
 }
 
 fn create_dummy_node(target_layer: &LayerRef, edge_to_split: &LEdgeRef) -> LNodeRef {
-    let graph = target_layer
-        .lock().graph()
-        .unwrap_or_default();
+    let graph = target_layer.lock().graph().unwrap_or_default();
     let dummy = LNode::new(&graph);
     {
         let mut dummy_guard = dummy.lock();
@@ -147,23 +149,23 @@ fn create_dummy_node(target_layer: &LayerRef, edge_to_split: &LEdgeRef) -> LNode
     dummy
 }
 
-fn target_layer_index(edge: &LEdgeRef, layers: &[LayerRef]) -> usize {
+fn target_layer_index(edge: &LEdgeRef, layer_indices: &FxHashMap<usize, usize>) -> usize {
     let target_layer = edge
-        .lock().target()
+        .lock()
+        .target()
         .and_then(|port| port.lock().node())
         .and_then(|node| node.lock().layer());
     let Some(target_layer) = target_layer else {
         return 0;
     };
-    layers
-        .iter()
-        .position(|layer| Arc::ptr_eq(layer, &target_layer))
+    layer_indices
+        .get(&(Arc::as_ptr(&target_layer) as usize))
+        .copied()
         .unwrap_or(0)
 }
 
 fn move_head_labels(old_edge: &LEdgeRef, new_edge: &LEdgeRef) {
-    let labels = old_edge
-        .lock().labels().clone();
+    let labels = old_edge.lock().labels().clone();
     for label in labels {
         let placement = {
             let mut label_guard = label.lock();
@@ -201,8 +203,10 @@ fn move_head_labels(old_edge: &LEdgeRef, new_edge: &LEdgeRef) {
                 .properties()
                 .has_property(InternalProperties::END_LABEL_EDGE)
             {
-                label_guard
-                    .set_property(InternalProperties::END_LABEL_EDGE, Some(Arc::downgrade(old_edge)));
+                label_guard.set_property(
+                    InternalProperties::END_LABEL_EDGE,
+                    Some(Arc::downgrade(old_edge)),
+                );
             }
         }
     }
@@ -212,12 +216,8 @@ fn set_dummy_node_properties(dummy_node: &LNodeRef, in_edge: &LEdgeRef, out_edge
     let in_edge_source = in_edge.lock().source();
     let out_edge_target = out_edge.lock().target();
 
-    let in_edge_source_node = in_edge_source
-        .as_ref()
-        .and_then(|port| port.lock().node());
-    let out_edge_target_node = out_edge_target
-        .as_ref()
-        .and_then(|port| port.lock().node());
+    let in_edge_source_node = in_edge_source.as_ref().and_then(|port| port.lock().node());
+    let out_edge_target_node = out_edge_target.as_ref().and_then(|port| port.lock().node());
 
     let in_source_type = in_edge_source_node
         .as_ref()
@@ -229,8 +229,7 @@ fn set_dummy_node_properties(dummy_node: &LNodeRef, in_edge: &LEdgeRef, out_edge
     if in_source_type == Some(NodeType::LongEdge) {
         if let Some(in_source_node) = in_edge_source_node {
             {
-                let (mut dummy_guard, source_guard) =
-                    (dummy_node.lock(), in_source_node.lock());
+                let (mut dummy_guard, source_guard) = (dummy_node.lock(), in_source_node.lock());
                 dummy_guard.set_property(
                     InternalProperties::LONG_EDGE_SOURCE,
                     source_guard.get_property(InternalProperties::LONG_EDGE_SOURCE),
@@ -248,8 +247,7 @@ fn set_dummy_node_properties(dummy_node: &LNodeRef, in_edge: &LEdgeRef, out_edge
     } else if in_source_type == Some(NodeType::Label) {
         if let Some(in_source_node) = in_edge_source_node {
             {
-                let (mut dummy_guard, source_guard) =
-                    (dummy_node.lock(), in_source_node.lock());
+                let (mut dummy_guard, source_guard) = (dummy_node.lock(), in_source_node.lock());
                 dummy_guard.set_property(
                     InternalProperties::LONG_EDGE_SOURCE,
                     source_guard.get_property(InternalProperties::LONG_EDGE_SOURCE),
@@ -265,8 +263,7 @@ fn set_dummy_node_properties(dummy_node: &LNodeRef, in_edge: &LEdgeRef, out_edge
     } else if out_target_type == Some(NodeType::Label) {
         if let Some(out_target_node) = out_edge_target_node {
             {
-                let (mut dummy_guard, target_guard) =
-                    (dummy_node.lock(), out_target_node.lock());
+                let (mut dummy_guard, target_guard) = (dummy_node.lock(), out_target_node.lock());
                 dummy_guard.set_property(
                     InternalProperties::LONG_EDGE_SOURCE,
                     target_guard.get_property(InternalProperties::LONG_EDGE_SOURCE),

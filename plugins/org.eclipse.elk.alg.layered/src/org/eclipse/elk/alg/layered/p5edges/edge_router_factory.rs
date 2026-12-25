@@ -1,6 +1,6 @@
+use org_eclipse_elk_graph::org::eclipse::elk::graph::util::elk_mutex::Mutex;
 use rustc_hash::FxHashMap;
 use std::sync::{Arc, LazyLock};
-use org_eclipse_elk_graph::org::eclipse::elk::graph::util::elk_mutex::Mutex;
 
 use org_eclipse_elk_core::org::eclipse::elk::core::alg::i_layout_phase::ILayoutPhase;
 use org_eclipse_elk_core::org::eclipse::elk::core::alg::i_layout_phase_factory::ILayoutPhaseFactory;
@@ -21,7 +21,8 @@ pub struct EdgeRouterFactory {
 
 impl EdgeRouterFactory {
     pub fn factory_for(edge_routing: EdgeRouting) -> Arc<EdgeRouterFactory> {
-        let mut cache = FACTORY_CACHE.lock();        if let Some(factory) = cache.get(&edge_routing) {
+        let mut cache = FACTORY_CACHE.lock();
+        if let Some(factory) = cache.get(&edge_routing) {
             return factory.clone();
         }
         let factory = Arc::new(EdgeRouterFactory { edge_routing });
@@ -33,6 +34,7 @@ impl EdgeRouterFactory {
 impl ILayoutPhaseFactory<LayeredPhases, LGraph> for EdgeRouterFactory {
     fn create_phase(&self) -> Box<dyn ILayoutPhase<LayeredPhases, LGraph>> {
         match self.edge_routing {
+            EdgeRouting::None => Box::new(PolylineEdgeRouter::geometry_only()),
             EdgeRouting::Polyline => Box::new(PolylineEdgeRouter::new()),
             EdgeRouting::Splines => Box::new(SplineEdgeRouter::new()),
             _ => Box::new(OrthogonalEdgeRouter::new()),

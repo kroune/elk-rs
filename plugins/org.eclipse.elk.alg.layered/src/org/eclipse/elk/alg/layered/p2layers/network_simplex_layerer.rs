@@ -11,7 +11,6 @@ use crate::org::eclipse::elk::alg::layered::graph::{LGraph, LNodeRef, Layer};
 use crate::org::eclipse::elk::alg::layered::intermediate::IntermediateProcessorStrategy;
 use crate::org::eclipse::elk::alg::layered::options::LayeredOptions;
 use crate::org::eclipse::elk::alg::layered::LayeredPhases;
-use org_eclipse_elk_graph::org::eclipse::elk::graph::util::ensure_sufficient_stack;
 
 static BASELINE_PROCESSING_CONFIGURATION: LazyLock<
     LayoutProcessorConfiguration<LayeredPhases, LGraph>,
@@ -48,7 +47,7 @@ impl NetworkSimplexLayerer {
         }
     }
 
-    /// Lock-free recursive DFS over pre-built flat CSR adjacency list.
+    /// Lock-free iterative DFS over pre-built flat CSR adjacency list.
     fn dfs_flat(
         idx: usize,
         adj_off: &[usize],
@@ -56,16 +55,21 @@ impl NetworkSimplexLayerer {
         visited: &mut [bool],
         component: &mut Vec<usize>,
     ) {
-        if visited[idx] {
-            return;
-        }
-        visited[idx] = true;
-        component.push(idx);
+        let mut pending = vec![idx];
+        while let Some(current) = pending.pop() {
+            if visited[current] {
+                continue;
+            }
+            visited[current] = true;
+            component.push(current);
 
-        for &neighbor in &adj_data[adj_off[idx]..adj_off[idx + 1]] {
-            ensure_sufficient_stack(|| {
-                Self::dfs_flat(neighbor, adj_off, adj_data, visited, component)
-            });
+            // Preserve the recursive implementation's adjacency order.
+            for &neighbor in adj_data[adj_off[current]..adj_off[current + 1]]
+                .iter()
+                .rev()
+            {
+                pending.push(neighbor);
+            }
         }
     }
 }
@@ -254,5 +258,29 @@ impl ILayoutPhase<LayeredPhases, LGraph> for NetworkSimplexLayerer {
         Some(LayoutProcessorConfiguration::create_from(
             &BASELINE_PROCESSING_CONFIGURATION,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NetworkSimplexLayerer;
+
+    #[test]
+    fn dfs_flat_handles_deep_chains_in_adjacency_order() {
+        let count = 100_000;
+        let adjacency_offsets: Vec<usize> = (0..=count).map(|index| index.min(count - 1)).collect();
+        let adjacency_data: Vec<usize> = (1..count).collect();
+        let mut visited = vec![false; count];
+        let mut component = Vec::with_capacity(count);
+
+        NetworkSimplexLayerer::dfs_flat(
+            0,
+            &adjacency_offsets,
+            &adjacency_data,
+            &mut visited,
+            &mut component,
+        );
+
+        assert_eq!(component, (0..count).collect::<Vec<_>>());
     }
 }

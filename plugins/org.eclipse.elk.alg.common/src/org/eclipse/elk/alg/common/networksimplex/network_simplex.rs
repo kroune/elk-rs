@@ -12,7 +12,6 @@ use super::incremental_pivots::{swap_tree_edge, IncrementalPivots, TreeData, FUZ
 use super::n_edge::NEdgeRef;
 use super::n_graph::NGraph;
 use super::n_node::NNodeRef;
-use org_eclipse_elk_graph::org::eclipse::elk::graph::util::ensure_sufficient_stack;
 
 const REMOVE_SUBTREES_THRESH: usize = 40;
 
@@ -475,38 +474,58 @@ impl<'a> NetworkSimplex<'a> {
     }
 
     fn tight_tree_dfs(&mut self, nid: usize) -> usize {
-        let mut node_count = 1;
+        // Each frame is `(node, next incident-edge position, subtree node count)`.
+        // Pushing children preserves the recursive implementation's adjacency order.
+        let mut stack = vec![(nid, 0usize, 1usize)];
         self.n_tree_node[nid] = true;
 
-        // Use cached adjacency list — zero Vec alloc, zero edge locks
-        let num_adj = self.node_edges[nid].len();
-        for i in 0..num_adj {
-            let eid = self.node_edges[nid][i];
-            if self.edge_visited[eid] {
-                continue;
-            }
-            self.edge_visited[eid] = true;
-
-            let opp_id = if self.e_src_id[eid] == nid {
-                self.e_tgt_id[eid]
-            } else {
-                self.e_src_id[eid]
+        while !stack.is_empty() {
+            let (current, pos) = {
+                let frame = stack.last().unwrap();
+                (frame.0, frame.1)
             };
+            if pos < self.node_edges[current].len() {
+                stack.last_mut().unwrap().1 += 1;
+                let eid = self.node_edges[current][pos];
+                if self.edge_visited[eid] {
+                    continue;
+                }
+                self.edge_visited[eid] = true;
 
-            if self.e_tree[eid] {
-                node_count += ensure_sufficient_stack(|| self.tight_tree_dfs(opp_id));
-            } else if !self.n_tree_node[opp_id] {
-                let src_layer = self.n_layer[self.e_src_id[eid]];
-                let tgt_layer = self.n_layer[self.e_tgt_id[eid]];
-                if self.e_delta[eid] == tgt_layer - src_layer {
-                    self.e_tree[eid] = true;
-                    self.tree_edge_ids.push(eid);
-                    node_count += ensure_sufficient_stack(|| self.tight_tree_dfs(opp_id));
+                let opp_id = if self.e_src_id[eid] == current {
+                    self.e_tgt_id[eid]
+                } else {
+                    self.e_src_id[eid]
+                };
+                let descend = if self.e_tree[eid] {
+                    true
+                } else if !self.n_tree_node[opp_id] {
+                    let src_layer = self.n_layer[self.e_src_id[eid]];
+                    let tgt_layer = self.n_layer[self.e_tgt_id[eid]];
+                    if self.e_delta[eid] == tgt_layer - src_layer {
+                        self.e_tree[eid] = true;
+                        self.tree_edge_ids.push(eid);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if descend {
+                    self.n_tree_node[opp_id] = true;
+                    stack.push((opp_id, 0, 1));
+                }
+            } else {
+                let completed = stack.pop().unwrap().2;
+                if let Some(parent) = stack.last_mut() {
+                    parent.2 += completed;
+                } else {
+                    return completed;
                 }
             }
         }
-
-        node_count
+        unreachable!("the root frame returns its subtree node count")
     }
 
     /// Java `minimalSlack`: of the edges between the tree and the other nodes, the

@@ -8,6 +8,14 @@ use org_eclipse_elk_core::org::eclipse::elk::core::options::port_side::PortSide;
 use crate::org::eclipse::elk::alg::layered::graph::{LEdgeRef, LNodeRef, LPortRef};
 use crate::org::eclipse::elk::alg::layered::p3order::cross_min_snapshot::CrossMinSnapshot;
 
+#[derive(Clone, Copy)]
+struct CrossingCorner {
+    primary: i32,
+    secondary: i32,
+    hyperedge: usize,
+    close: bool,
+}
+
 struct HyperedgeLayerCache {
     he_left_offsets: Vec<u32>,
     he_left_ports: Vec<u32>,
@@ -24,6 +32,8 @@ pub struct HyperedgeCrossingsCounter {
     scratch_bjm_tree: Vec<i32>,
     scratch_left_corners: Vec<u64>,
     scratch_right_corners: Vec<u64>,
+    scratch_left_corner_records: Vec<CrossingCorner>,
+    scratch_right_corner_records: Vec<CrossingCorner>,
 }
 
 use org_eclipse_elk_core::org::eclipse::elk::core::util::elk_trace::ElkTrace;
@@ -48,6 +58,8 @@ impl HyperedgeCrossingsCounter {
             scratch_bjm_tree: Vec::new(),
             scratch_left_corners: Vec::new(),
             scratch_right_corners: Vec::new(),
+            scratch_left_corner_records: Vec::new(),
+            scratch_right_corner_records: Vec::new(),
         }
     }
 
@@ -163,7 +175,10 @@ impl HyperedgeCrossingsCounter {
         }
         if self.layer_caches[layer_index].is_none() {
             let left_flats: Vec<u32> = left_layer.iter().map(|n| snap.node_flat_index(n)).collect();
-            let right_flats: Vec<u32> = right_layer.iter().map(|n| snap.node_flat_index(n)).collect();
+            let right_flats: Vec<u32> = right_layer
+                .iter()
+                .map(|n| snap.node_flat_index(n))
+                .collect();
             let built = build_hyperedge_layer_cache(snap, layer_index, &left_flats, &right_flats);
             self.layer_caches[layer_index] = Some(built);
         }
@@ -281,13 +296,9 @@ impl HyperedgeCrossingsCounter {
         let num_he = cache.he_left_offsets.len().saturating_sub(1);
         let port_positions = &self.port_positions;
 
-        let can_pack_corners =
-            (source_count as usize) < (1 << 20)
-                && (target_count as usize) < (1 << 20)
-                && num_he < (1 << 20);
-        if !can_pack_corners {
-            return None;
-        }
+        let can_pack_corners = (source_count as usize) < (1 << 20)
+            && (target_count as usize) < (1 << 20)
+            && num_he < (1 << 20);
 
         // 3. Compute (ul, ll, ur, lr) per hyperedge and emit packed sort keys + corners
         let he_keys = &mut self.scratch_he_keys;
@@ -299,6 +310,14 @@ impl HyperedgeCrossingsCounter {
         left_corners.reserve(num_he * 2);
         right_corners.clear();
         right_corners.reserve(num_he * 2);
+        let left_corner_records = &mut self.scratch_left_corner_records;
+        let right_corner_records = &mut self.scratch_right_corner_records;
+        left_corner_records.clear();
+        right_corner_records.clear();
+        if !can_pack_corners {
+            left_corner_records.reserve(num_he * 2);
+            right_corner_records.reserve(num_he * 2);
+        }
 
         for h in 0..num_he {
             let ls = cache.he_left_offsets[h] as usize;
@@ -330,11 +349,38 @@ impl HyperedgeCrossingsCounter {
             }
 
             he_keys.push(((ul as u64) << 32) | (ur as u64));
-            let h_bits = (h as u64) << 1;
-            left_corners.push(((ul as u64) << 42) | ((ll as u64) << 21) | h_bits);
-            left_corners.push(((ll as u64) << 42) | ((ul as u64) << 21) | h_bits | 1);
-            right_corners.push(((ur as u64) << 42) | ((lr as u64) << 21) | h_bits);
-            right_corners.push(((lr as u64) << 42) | ((ur as u64) << 21) | h_bits | 1);
+            if can_pack_corners {
+                let h_bits = (h as u64) << 1;
+                left_corners.push(((ul as u64) << 42) | ((ll as u64) << 21) | h_bits);
+                left_corners.push(((ll as u64) << 42) | ((ul as u64) << 21) | h_bits | 1);
+                right_corners.push(((ur as u64) << 42) | ((lr as u64) << 21) | h_bits);
+                right_corners.push(((lr as u64) << 42) | ((ur as u64) << 21) | h_bits | 1);
+            } else {
+                left_corner_records.push(CrossingCorner {
+                    primary: ul,
+                    secondary: ll,
+                    hyperedge: h,
+                    close: false,
+                });
+                left_corner_records.push(CrossingCorner {
+                    primary: ll,
+                    secondary: ul,
+                    hyperedge: h,
+                    close: true,
+                });
+                right_corner_records.push(CrossingCorner {
+                    primary: ur,
+                    secondary: lr,
+                    hyperedge: h,
+                    close: false,
+                });
+                right_corner_records.push(CrossingCorner {
+                    primary: lr,
+                    secondary: ur,
+                    hyperedge: h,
+                    close: true,
+                });
+            }
         }
 
         // 4. Straight crossings via branchless 1-indexed BJM tree on top-down `ur`
@@ -359,27 +405,17 @@ impl HyperedgeCrossingsCounter {
             }
         }
 
-        // 5. Left & right overlap crossings
-        left_corners.sort_unstable();
-        let mut open = 0i32;
-        for &c in left_corners.iter() {
-            if (c & 1) == 0 {
-                open += 1;
-            } else {
-                open -= 1;
-                crossings += open;
-            }
-        }
-
-        right_corners.sort_unstable();
-        open = 0;
-        for &c in right_corners.iter() {
-            if (c & 1) == 0 {
-                open += 1;
-            } else {
-                open -= 1;
-                crossings += open;
-            }
+        // 5. Left & right overlap crossings. The packed representation is the
+        // tuple (primary, secondary, hyperedge, close), so oversized layers use
+        // that tuple directly instead of overflowing its 21-bit fields.
+        if can_pack_corners {
+            left_corners.sort_unstable();
+            crossings += count_packed_overlap_crossings(left_corners);
+            right_corners.sort_unstable();
+            crossings += count_packed_overlap_crossings(right_corners);
+        } else {
+            crossings += count_record_overlap_crossings(left_corner_records);
+            crossings += count_record_overlap_crossings(right_corner_records);
         }
 
         Some(crossings)
@@ -398,10 +434,12 @@ impl HyperedgeCrossingsCounter {
 
         // ── Pre-compute node membership sets for O(1) layer checks ──
         // Replaces edge_is_in_layer() (5 locks/call) with 2-lock inline check.
-        let left_node_set: FxHashSet<usize> = left_layer.iter()
-            .map(|n| Arc::as_ptr(n) as usize).collect();
-        let right_node_set: FxHashSet<usize> = right_layer.iter()
-            .map(|n| Arc::as_ptr(n) as usize).collect();
+        let left_node_set: FxHashSet<usize> =
+            left_layer.iter().map(|n| Arc::as_ptr(n) as usize).collect();
+        let right_node_set: FxHashSet<usize> = right_layer
+            .iter()
+            .map(|n| Arc::as_ptr(n) as usize)
+            .collect();
 
         // Inline in-layer check for outgoing edges from left_layer.
         // Source is known to be in left_layer; in-layer iff target node is also in left_layer.
@@ -424,8 +462,7 @@ impl HyperedgeCrossingsCounter {
 
         let mut source_count = 0i32;
         for node in left_layer {
-            let ports = node
-                .lock().ports().clone();
+            let ports = node.lock().ports().clone();
             for port in ports {
                 let (outgoing, port_name) = {
                     let port_guard = port.lock();
@@ -461,8 +498,7 @@ impl HyperedgeCrossingsCounter {
         let mut target_count = 0i32;
         let do_trace_name = trace_call.is_some_and(|c| c < 64);
         for node in right_layer {
-            let ports = node
-                .lock().ports().clone();
+            let ports = node.lock().ports().clone();
 
             let mut north_input_ports = 0i32;
             for port in &ports {
@@ -532,18 +568,17 @@ impl HyperedgeCrossingsCounter {
         let mut active: Vec<bool> = Vec::new();
 
         for node in left_layer {
-            let ports = node
-                .lock().ports().clone();
+            let ports = node.lock().ports().clone();
             for source_port in ports {
-                let outgoing = source_port
-                    .lock().outgoing_edges().clone();
+                let outgoing = source_port.lock().outgoing_edges().clone();
                 for edge in outgoing {
                     // Combined: get target port + in-layer check in single edge lock.
                     // Saves 1 edge lock vs separate target() + is_out_in_layer() calls.
                     let (target_port, in_layer) = {
                         let eg = edge.lock();
                         let t = eg.target();
-                        let il = t.as_ref()
+                        let il = t
+                            .as_ref()
                             .and_then(|tp| tp.lock().node())
                             .is_some_and(|n| left_node_set.contains(&(Arc::as_ptr(&n) as usize)));
                         (t, il)
@@ -626,8 +661,7 @@ impl HyperedgeCrossingsCounter {
             hyperedge.upper_right = target_count;
             for port in &hyperedge.ports {
                 let pos = port_position(&self.port_positions, port);
-                let node_ptr = port.lock().node()
-                    .map(|n| Arc::as_ptr(&n) as usize);
+                let node_ptr = port.lock().node().map(|n| Arc::as_ptr(&n) as usize);
                 let in_left = node_ptr.is_some_and(|p| left_node_set.contains(&p));
                 let in_right = node_ptr.is_some_and(|p| right_node_set.contains(&p));
                 if in_left {
@@ -840,6 +874,42 @@ impl HyperedgeCorner {
     }
 }
 
+fn count_packed_overlap_crossings(corners: &[u64]) -> i32 {
+    let mut crossings = 0i32;
+    let mut open = 0i32;
+    for &corner in corners {
+        if (corner & 1) == 0 {
+            open += 1;
+        } else {
+            open -= 1;
+            crossings += open;
+        }
+    }
+    crossings
+}
+
+fn count_record_overlap_crossings(corners: &mut [CrossingCorner]) -> i32 {
+    corners.sort_unstable_by_key(|corner| {
+        (
+            corner.primary,
+            corner.secondary,
+            corner.hyperedge,
+            corner.close,
+        )
+    });
+    let mut crossings = 0i32;
+    let mut open = 0i32;
+    for corner in corners {
+        if corner.close {
+            open -= 1;
+            crossings += open;
+        } else {
+            open += 1;
+        }
+    }
+    crossings
+}
+
 fn build_hyperedge_layer_cache(
     snap: &CrossMinSnapshot,
     layer_index: usize,
@@ -1033,6 +1103,36 @@ mod tests {
     use crate::org::eclipse::elk::alg::layered::graph::{LEdge, LGraph, LNode, LPort, Layer};
 
     #[test]
+    fn oversized_corner_records_match_packed_corner_order_and_count() {
+        let mut packed = Vec::new();
+        let mut records = Vec::new();
+        for h in 0..8usize {
+            let ul = (7 - h) as i32;
+            let ll = (h * 3 % 11) as i32;
+            let h_bits = (h as u64) << 1;
+            packed.push(((ul as u64) << 42) | ((ll as u64) << 21) | h_bits);
+            packed.push(((ll as u64) << 42) | ((ul as u64) << 21) | h_bits | 1);
+            records.push(CrossingCorner {
+                primary: ul,
+                secondary: ll,
+                hyperedge: h,
+                close: false,
+            });
+            records.push(CrossingCorner {
+                primary: ll,
+                secondary: ul,
+                hyperedge: h,
+                close: true,
+            });
+        }
+        packed.sort_unstable();
+        assert_eq!(
+            count_packed_overlap_crossings(&packed),
+            count_record_overlap_crossings(&mut records)
+        );
+    }
+
+    #[test]
     fn flat_hyperedge_counter_matches_legacy_across_reorders_and_north_ports() {
         let graph = LGraph::new();
         let l0 = Layer::new(&graph);
@@ -1102,11 +1202,7 @@ mod tests {
             vec![1, 2, 0],
             vec![2, 1, 0],
         ];
-        let perms_r = [
-            vec![0usize, 1, 2],
-            vec![1, 0, 2],
-            vec![2, 1, 0],
-        ];
+        let perms_r = [vec![0usize, 1, 2], vec![1, 0, 2], vec![2, 1, 0]];
         for pl in &perms_l {
             for pr in &perms_r {
                 let l_nodes: Vec<LNodeRef> = pl.iter().map(|&i| left[i].clone()).collect();

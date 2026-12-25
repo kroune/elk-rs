@@ -227,6 +227,34 @@ fn long_chains_lay_out_on_a_small_stack() {
     }
 }
 
+#[test]
+fn long_edge_dummy_chains_lay_out_on_a_small_stack() {
+    let count = 3 * DEPTH;
+    let children: Vec<String> = (0..count)
+        .map(|i| format!(r#"{{"id":"n{i}","width":10,"height":10}}"#))
+        .collect();
+    let mut edges: Vec<String> = (1..count)
+        .map(|i| {
+            format!(
+                r#"{{"id":"e{i}","sources":["n{}"],"targets":["n{i}"]}}"#,
+                i - 1
+            )
+        })
+        .collect();
+    edges.push(format!(
+        r#"{{"id":"long","sources":["n0"],"targets":["n{}"]}}"#,
+        count - 1
+    ));
+    let graph = format!(
+        r#"{{"id":"g","layoutOptions":{{"elk.algorithm":"layered","elk.layered.nodePlacement.strategy":"LINEAR_SEGMENTS"}},"children":[{}],"edges":[{}]}}"#,
+        children.join(","),
+        edges.join(",")
+    );
+
+    let result = lay_out_json(graph);
+    assert!(result.is_ok(), "{result:?}");
+}
+
 /// A ladder with two nodes on each level and edges from both nodes of a level to both of the
 /// next: the breadth-first treeifier keeps every edge, so the number of paths from the root
 /// doubles with each level. ELK Java walks every path and does not finish; the layout fails.

@@ -4,8 +4,8 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
 use org_eclipse_elk_core::org::eclipse::elk::core::util::elk_trace::ElkTrace;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use serde_json::{Map, Value};
 
@@ -359,6 +359,61 @@ impl JsonImporter {
             out.reserve(est_cap);
         }
         self.write_node_object(graph, root_obj, &JsonPath::Root, &index, out);
+        Ok(true)
+    }
+
+    /// Stream only the root children's `id`, `x`, and `y` fields without
+    /// materializing the laid-out graph or its JSON representation.
+    pub(crate) fn try_transfer_and_serialize_positions_into(
+        &mut self,
+        graph: &ElkNodeRef,
+        out: &mut Vec<u8>,
+    ) -> JsonResult<bool> {
+        if !serde_json_map_is_sorted()
+            || !self.edge_section_ptr_map.is_empty()
+            || ElkTrace::global().json_edge_adjust
+        {
+            return Ok(false);
+        }
+        let model = self
+            .input_model
+            .clone()
+            .ok_or_else(|| JsonImportException::new("No input model available."))?;
+        let json_root = model.borrow();
+        let Some(root_obj) = json_root.as_object() else {
+            return Ok(false);
+        };
+        let include_children_hint = self.has_include_children_option(root_obj);
+        let Some(index) = self.collect_stream_index(graph, &json_root, include_children_hint)?
+        else {
+            return Ok(false);
+        };
+        let root_children_json = root_obj
+            .get("children")
+            .and_then(Value::as_array)
+            .ok_or_else(|| JsonImportException::new("Expected a children array."))?;
+        let mut positions = Vec::with_capacity(index.root_children.len());
+        for (child_index, node) in index.root_children.iter().enumerate() {
+            let Some(node) = node else {
+                return Ok(false);
+            };
+            let id = root_children_json
+                .get(child_index)
+                .and_then(Value::as_object)
+                .and_then(|child| child.get("id"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let (x, y) = {
+                let mut node = node.borrow_mut();
+                let shape = node.connectable().shape();
+                (shape.x(), shape.y())
+            };
+            positions.push(serde_json::json!({"id": id, "x": x, "y": y}));
+        }
+        out.clear();
+        write_json_value_js(out, &Value::Array(positions)).map_err(|err| {
+            JsonImportException::new(format!("Failed to serialize positions JSON: {err}"))
+        })?;
         Ok(true)
     }
 
@@ -727,11 +782,7 @@ impl JsonImporter {
                                     {
                                         let edge_path = JsonPath::One(PathStep::Edges(i));
                                         self.write_edge_object(
-                                            edge_ref,
-                                            edge_obj,
-                                            &edge_path,
-                                            index,
-                                            out,
+                                            edge_ref, edge_obj, &edge_path, index, out,
                                         );
                                     } else {
                                         write_json_value(out, item);
@@ -740,11 +791,7 @@ impl JsonImporter {
                                     let edge_path = path.with_step(PathStep::Edges(i));
                                     if let Some(edge_ref) = index.edges.get(&edge_path) {
                                         self.write_edge_object(
-                                            edge_ref,
-                                            edge_obj,
-                                            &edge_path,
-                                            index,
-                                            out,
+                                            edge_ref, edge_obj, &edge_path, index, out,
                                         );
                                     } else {
                                         write_json_value(out, item);
@@ -770,11 +817,7 @@ impl JsonImporter {
                                 let port_path = path.with_step(PathStep::Ports(i));
                                 if let Some(port_ref) = index.ports.get(&port_path) {
                                     self.write_port_object(
-                                        port_ref,
-                                        port_obj,
-                                        &port_path,
-                                        index,
-                                        out,
+                                        port_ref, port_obj, &port_path, index, out,
                                     );
                                 } else {
                                     write_json_value(out, item);
@@ -918,9 +961,7 @@ impl JsonImporter {
                 }
             };
             let props = e.element().properties();
-            let jps = if !props.is_empty()
-                && props.has_property(CoreOptions::JUNCTION_POINTS)
-            {
+            let jps = if !props.is_empty() && props.has_property(CoreOptions::JUNCTION_POINTS) {
                 props.get_property(CoreOptions::JUNCTION_POINTS)
             } else {
                 None
@@ -1760,7 +1801,8 @@ impl JsonImporter {
                 } else {
                     return;
                 };
-                if JsonAdapter::string_val(value).is_ok_and(|text| data.parse_value(&text).is_some())
+                if JsonAdapter::string_val(value)
+                    .is_ok_and(|text| data.parse_value(&text).is_some())
                 {
                     *slot = Some(value);
                 }
@@ -2152,7 +2194,8 @@ impl JsonImporter {
             || !self.shape_coords_map.is_empty()
             || !self.edge_coords_map.is_empty()
         {
-            let parent = parent_opt.or_else(|| node.borrow().parent().map(ElkGraphElementRef::Node));
+            let parent =
+                parent_opt.or_else(|| node.borrow().parent().map(ElkGraphElementRef::Node));
             self.record_coordinate_modes_from_opts(nkey, shape_opt, edge_opt, parent.as_ref());
             self.transfer_xywh_to_json(nx, ny, node_width, node_height, json_obj, parent.as_ref());
         } else {
@@ -2312,7 +2355,8 @@ impl JsonImporter {
                         self.passthrough_compacted_parent_keys
                             .push(node_key(&parent_node));
                     } else if should_compact_inside_self_loop_node {
-                        let parent_has_single_child = parent_node.borrow_mut().children().len() == 1;
+                        let parent_has_single_child =
+                            parent_node.borrow_mut().children().len() == 1;
                         if parent_has_single_child {
                             self.passthrough_compacted_parent_keys
                                 .push(node_key(&parent_node));
@@ -2961,11 +3005,10 @@ impl JsonImporter {
                 self.resolve_global_xy(&ElkGraphElementRef::Node(containing_node.clone()))
             }
             EdgeCoords::Parent => {
-                let orig_parent = original_parent.ok_or_else(|| {
-                    JsonImportException::new("Edge has no original parent.")
-                })?;
-                let (cx, cy) = self
-                    .resolve_global_xy(&ElkGraphElementRef::Node(containing_node.clone()));
+                let orig_parent = original_parent
+                    .ok_or_else(|| JsonImportException::new("Edge has no original parent."))?;
+                let (cx, cy) =
+                    self.resolve_global_xy(&ElkGraphElementRef::Node(containing_node.clone()));
                 let (ox, oy) =
                     self.resolve_global_xy(&ElkGraphElementRef::Node(orig_parent.clone()));
                 (cx - ox, cy - oy)
@@ -2990,9 +3033,12 @@ impl JsonImporter {
             match (src, tgt) {
                 (Some(s), Some(t)) if Rc::ptr_eq(&s, &t) => {
                     let sk = node_key(&s);
-                    self.inside_self_loop_node_x_delta
-                        .get(&sk)
-                        .map(|&delta| (self.resolve_global_xy(&ElkGraphElementRef::Node(s)).0, delta))
+                    self.inside_self_loop_node_x_delta.get(&sk).map(|&delta| {
+                        (
+                            self.resolve_global_xy(&ElkGraphElementRef::Node(s)).0,
+                            delta,
+                        )
+                    })
                 }
                 _ => None,
             }
@@ -3589,10 +3635,7 @@ fn write_json_value(out: &mut Vec<u8>, v: &Value) {
     }
 }
 
-fn json_object_ref<'a>(
-    root: &'a Value,
-    path: &JsonPath,
-) -> JsonResult<&'a Map<String, Value>> {
+fn json_object_ref<'a>(root: &'a Value, path: &JsonPath) -> JsonResult<&'a Map<String, Value>> {
     let value = match path {
         JsonPath::Root => Some(root),
         JsonPath::One(a) => step_value(root, *a),
@@ -3617,7 +3660,9 @@ fn json_object_mut<'a>(
         JsonPath::Root => Some(root),
         JsonPath::One(a) => step_value_mut(root, *a),
         JsonPath::Two(a, b) => step_value_mut(root, *a).and_then(|v| step_value_mut(v, *b)),
-        JsonPath::Many(steps) => steps.iter().try_fold(root, |cur, &step| step_value_mut(cur, step)),
+        JsonPath::Many(steps) => steps
+            .iter()
+            .try_fold(root, |cur, &step| step_value_mut(cur, step)),
     }
     .ok_or_else(|| {
         JsonImportError::from(JsonImportException::new("JSON pointer did not resolve."))
@@ -3682,10 +3727,12 @@ pub(crate) fn resolve_property_optional<T: Clone + Send + Sync + 'static>(
     props: &MapPropertyHolder,
     property: &Property<T>,
 ) -> Option<T> {
-    props.get_value(property.id()).and_then(|value| match value {
-        PropertyValue::Proxy(proxy) => resolve_proxy::<T>(proxy.as_ref(), property.id()),
-        other => other.downcast_ref::<T>().cloned(),
-    })
+    props
+        .get_value(property.id())
+        .and_then(|value| match value {
+            PropertyValue::Proxy(proxy) => resolve_proxy::<T>(proxy.as_ref(), property.id()),
+            other => other.downcast_ref::<T>().cloned(),
+        })
 }
 
 fn resolve_proxy<T: Clone + Send + Sync + 'static>(

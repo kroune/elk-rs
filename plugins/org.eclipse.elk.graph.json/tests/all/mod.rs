@@ -1,5 +1,6 @@
 mod algorithms_java_parity_fixtures_test;
 mod common;
+mod compact_layered_test;
 mod core_layout_parity_regressions_test;
 mod deep_graph_stack_test;
 mod edge_coords_test;

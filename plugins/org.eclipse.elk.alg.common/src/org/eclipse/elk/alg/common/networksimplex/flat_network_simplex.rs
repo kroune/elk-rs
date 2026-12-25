@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 
 use org_eclipse_elk_core::org::eclipse::elk::core::util::elk_trace::ElkTrace;
-use org_eclipse_elk_graph::org::eclipse::elk::graph::util::ensure_sufficient_stack;
 
 use super::incremental_pivots::{swap_tree_edge, Csr, IncrementalPivots, TreeData, FUZZY_ST_ZERO};
 
@@ -549,38 +548,58 @@ impl FlatCoreSolver {
     }
 
     fn tight_tree_dfs(&mut self, nid: usize) -> usize {
-        let mut node_count = 1;
+        // Each frame is `(node, next incident-edge position, subtree node count)`.
+        // Pushing children preserves the recursive implementation's adjacency order.
+        let mut stack = vec![(nid, self.node_edges_off[nid], 1usize)];
         self.n_tree_node[nid] = true;
 
-        let start = self.node_edges_off[nid];
-        let end = self.node_edges_off[nid + 1];
-        for pos in start..end {
-            let eid = self.node_edges_data[pos];
-            if self.edge_visited[eid] {
-                continue;
-            }
-            self.edge_visited[eid] = true;
-
-            let opp_id = if self.e_src_id[eid] == nid {
-                self.e_tgt_id[eid]
-            } else {
-                self.e_src_id[eid]
+        while !stack.is_empty() {
+            let (current, pos) = {
+                let frame = stack.last().unwrap();
+                (frame.0, frame.1)
             };
+            if pos < self.node_edges_off[current + 1] {
+                stack.last_mut().unwrap().1 += 1;
+                let eid = self.node_edges_data[pos];
+                if self.edge_visited[eid] {
+                    continue;
+                }
+                self.edge_visited[eid] = true;
 
-            if self.e_tree[eid] {
-                node_count += ensure_sufficient_stack(|| self.tight_tree_dfs(opp_id));
-            } else if !self.n_tree_node[opp_id] {
-                let src_layer = self.n_layer[self.e_src_id[eid]];
-                let tgt_layer = self.n_layer[self.e_tgt_id[eid]];
-                if self.e_delta[eid] == tgt_layer - src_layer {
-                    self.e_tree[eid] = true;
-                    self.tree_edge_ids.push(eid);
-                    node_count += ensure_sufficient_stack(|| self.tight_tree_dfs(opp_id));
+                let opp_id = if self.e_src_id[eid] == current {
+                    self.e_tgt_id[eid]
+                } else {
+                    self.e_src_id[eid]
+                };
+                let descend = if self.e_tree[eid] {
+                    true
+                } else if !self.n_tree_node[opp_id] {
+                    let src_layer = self.n_layer[self.e_src_id[eid]];
+                    let tgt_layer = self.n_layer[self.e_tgt_id[eid]];
+                    if self.e_delta[eid] == tgt_layer - src_layer {
+                        self.e_tree[eid] = true;
+                        self.tree_edge_ids.push(eid);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if descend {
+                    self.n_tree_node[opp_id] = true;
+                    stack.push((opp_id, self.node_edges_off[opp_id], 1));
+                }
+            } else {
+                let completed = stack.pop().unwrap().2;
+                if let Some(parent) = stack.last_mut() {
+                    parent.2 += completed;
+                } else {
+                    return completed;
                 }
             }
         }
-
-        node_count
+        unreachable!("the root frame returns its subtree node count")
     }
 
     /// Java `minimalSlack`: of the edges between the tree and the other nodes, the
@@ -935,6 +954,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn deep_tight_tree_uses_iterative_dfs() {
+        let count = 100_000usize;
+        let mut edges = Vec::with_capacity(count * 2);
+        for source in 0..count {
+            // The second edge keeps the whole chain in the network-simplex core
+            // instead of pruning it as a sequence of dangling subtrees.
+            if source + 1 < count {
+                edges.push((source, source + 1, 1, 1.0));
+            }
+            if source + 2 < count {
+                edges.push((source, source + 2, 2, 1.0));
+            }
+        }
+
+        let result = FlatNetworkSimplex::new(count, edges).execute();
+        assert_eq!(result.layers, (0..count as i32).collect::<Vec<_>>());
     }
 
     #[test]

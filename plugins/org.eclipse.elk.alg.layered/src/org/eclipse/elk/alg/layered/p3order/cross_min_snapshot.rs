@@ -69,8 +69,8 @@ pub struct CrossMinSnapshot {
     /// True iff all North/South `IN_LAYER_LAYOUT_UNIT`, `PORT_DUMMY`, and `ORIGIN::LPort` references
     /// resolved cleanly inside this snapshot (enables 100% lock-free N/S crossing counting).
     ns_metadata_complete: bool,
-    /// True iff `n_ports < (1 << 20)` and every cross-layer outgoing edge of layer `l` targets a
-    /// snapshot port in layer `l + 1` (enables 100% lock-free hyperedge crossing counting).
+    /// True iff every cross-layer outgoing edge of layer `l` targets a snapshot port
+    /// in layer `l + 1` (enables 100% lock-free hyperedge crossing counting).
     hyperedges_self_contained: bool,
     /// Whether every node in this snapshot has ports sorted by `PortSide`
     all_nodes_sorted_by_side: bool,
@@ -183,16 +183,17 @@ impl CrossMinSnapshot {
         let mut port_side = vec![PortSide::Undefined; n_ports];
         let mut port_owner = vec![u32::MAX; n_ports];
 
-        // Temp storage for per-port edge lists (converted to CSR after traversal)
-        let mut port_in_lists: Vec<Vec<u32>> = vec![Vec::new(); n_ports];
-        let mut port_out_lists: Vec<Vec<u32>> = vec![Vec::new(); n_ports];
+        // Count first, then fill flat CSR lists in a second pass. Two Vec headers per
+        // port plus their tiny heap allocations dominate peak memory on long-edge-heavy
+        // graphs. The counts are reused as fill cursors after the offsets are built.
+        let mut port_in_counts = vec![0usize; n_ports];
+        let mut port_out_counts = vec![0usize; n_ports];
 
         let mut flat_node_idx: u32 = 0;
 
         for (layer_index, layer_nodes) in order.iter().enumerate() {
             for node_ref in layer_nodes {
-                let node_ptr = Arc::as_ptr(node_ref) as usize;
-                node_map.insert(node_ptr, flat_node_idx);
+                node_map.insert(std::sync::Arc::as_ptr(node_ref) as usize, flat_node_idx);
                 node_refs_vec.push(node_ref.clone());
 
                 {
@@ -234,8 +235,7 @@ impl CrossMinSnapshot {
                     let mut side_counts = [0u32; 5];
 
                     for port_ref in node_guard.ports() {
-                        let port_ptr = Arc::as_ptr(port_ref) as usize;
-
+                        let port_ptr = std::sync::Arc::as_ptr(port_ref) as usize;
                         {
                             let mut port_guard = port_ref.lock();
                             let pid = port_guard.shape().graph_element().id as u32;
@@ -260,37 +260,14 @@ impl CrossMinSnapshot {
                                 port_owner[pid_usize] = flat_node_idx;
                                 port_refs_vec[pid_usize] = Some(port_ref.clone());
 
-                                // Collect incoming edge source ports. An edge may connect
-                                // this port with itself: the port is locked already, and
-                                // its id is `pid`.
                                 for edge in port_guard.incoming_edges() {
-                                    {
-                                        let edge_guard = edge.lock();
-                                        if let Some(src_port) = edge_guard.source() {
-                                            let src_pid = if Arc::ptr_eq(&src_port, port_ref) {
-                                                pid
-                                            } else {
-                                                let mut src_guard = src_port.lock();
-                                                src_guard.shape().graph_element().id as u32
-                                            };
-                                            port_in_lists[pid_usize].push(src_pid);
-                                        }
+                                    if edge.lock().source().is_some() {
+                                        port_in_counts[pid_usize] += 1;
                                     }
                                 }
-
-                                // Collect outgoing edge target ports
                                 for edge in port_guard.outgoing_edges() {
-                                    {
-                                        let edge_guard = edge.lock();
-                                        if let Some(tgt_port) = edge_guard.target() {
-                                            let tgt_pid = if Arc::ptr_eq(&tgt_port, port_ref) {
-                                                pid
-                                            } else {
-                                                let mut tgt_guard = tgt_port.lock();
-                                                tgt_guard.shape().graph_element().id as u32
-                                            };
-                                            port_out_lists[pid_usize].push(tgt_pid);
-                                        }
+                                    if edge.lock().target().is_some() {
+                                        port_out_counts[pid_usize] += 1;
                                     }
                                 }
                             }
@@ -312,11 +289,69 @@ impl CrossMinSnapshot {
         // Sentinel for last node
         node_port_offset.push(node_port_ids.len() as u32);
 
-        let live_port_ids: Vec<AtomicU32> = node_port_ids.iter().map(|&p| AtomicU32::new(p)).collect();
+        let live_port_ids: Vec<AtomicU32> =
+            node_port_ids.iter().map(|&p| AtomicU32::new(p)).collect();
 
-        // Convert per-port edge lists to CSR and precompute in-layer / pure-bipartite flags
+        let mut port_in_offset = Vec::with_capacity(n_ports + 1);
+        let mut port_out_offset = Vec::with_capacity(n_ports + 1);
+        port_in_offset.push(0u32);
+        port_out_offset.push(0u32);
+        for pid in 0..n_ports {
+            port_in_offset.push(port_in_offset[pid] + port_in_counts[pid] as u32);
+            port_out_offset.push(port_out_offset[pid] + port_out_counts[pid] as u32);
+        }
+        let mut port_in_src = vec![u32::MAX; port_in_offset[n_ports] as usize];
+        let mut port_out_tgt = vec![u32::MAX; port_out_offset[n_ports] as usize];
+        // Reuse the counts as cursors. Iterating ports by ID does not reorder any
+        // individual adjacency list: each list retains its LPort edge order.
+        for pid in 0..n_ports {
+            port_in_counts[pid] = port_in_offset[pid] as usize;
+            port_out_counts[pid] = port_out_offset[pid] as usize;
+        }
+        for (pid, port_ref) in port_refs_vec.iter().enumerate() {
+            let Some(port_ref) = port_ref else {
+                continue;
+            };
+            let port_guard = port_ref.lock();
+            for edge in port_guard.incoming_edges() {
+                let edge_guard = edge.lock();
+                if let Some(src_port) = edge_guard.source() {
+                    let src_pid = if Arc::ptr_eq(&src_port, port_ref) {
+                        pid as u32
+                    } else {
+                        let mut src_guard = src_port.lock();
+                        src_guard.shape().graph_element().id as u32
+                    };
+                    let cursor = &mut port_in_counts[pid];
+                    port_in_src[*cursor] = src_pid;
+                    *cursor += 1;
+                }
+            }
+            for edge in port_guard.outgoing_edges() {
+                let edge_guard = edge.lock();
+                if let Some(tgt_port) = edge_guard.target() {
+                    let tgt_pid = if Arc::ptr_eq(&tgt_port, port_ref) {
+                        pid as u32
+                    } else {
+                        let mut tgt_guard = tgt_port.lock();
+                        tgt_guard.shape().graph_element().id as u32
+                    };
+                    let cursor = &mut port_out_counts[pid];
+                    port_out_tgt[*cursor] = tgt_pid;
+                    *cursor += 1;
+                }
+            }
+        }
+        debug_assert!(
+            (0..n_ports).all(|pid| port_in_counts[pid] == port_in_offset[pid + 1] as usize)
+        );
+        debug_assert!(
+            (0..n_ports).all(|pid| port_out_counts[pid] == port_out_offset[pid + 1] as usize)
+        );
+
+        // Precompute in-layer / pure-bipartite flags.
         let mut has_any_hyperedges = false;
-        let mut hyperedges_self_contained = n_ports < (1 << 20);
+        let mut hyperedges_self_contained = true;
         let n_layers = order.len();
         let mut port_has_in_layer_edge = vec![false; n_ports];
         let mut layer_side_has_in_layer = vec![false; n_layers * 2];
@@ -330,8 +365,10 @@ impl CrossMinSnapshot {
             if port_refs_vec[pid].is_none() {
                 continue;
             }
-            let in_list = &port_in_lists[pid];
-            let out_list = &port_out_lists[pid];
+            let in_list =
+                &port_in_src[port_in_offset[pid] as usize..port_in_offset[pid + 1] as usize];
+            let out_list =
+                &port_out_tgt[port_out_offset[pid] as usize..port_out_offset[pid + 1] as usize];
             if in_list.len() + out_list.len() > 1 {
                 has_any_hyperedges = true;
             }
@@ -388,28 +425,13 @@ impl CrossMinSnapshot {
                     if o_layer != p_layer + 1 || o_side != PortSide::West {
                         layer_pure_bipartite[p_layer] = false;
                     }
-                } else if p_side == PortSide::West && p_layer > 0
+                } else if p_side == PortSide::West
+                    && p_layer > 0
                     && (o_layer != p_layer - 1 || o_side != PortSide::East)
                 {
                     layer_pure_bipartite[p_layer - 1] = false;
                 }
             }
-        }
-
-        let mut port_in_offset = Vec::with_capacity(n_ports + 1);
-        let mut port_in_src = Vec::new();
-        port_in_offset.push(0);
-        for list in &port_in_lists {
-            port_in_src.extend_from_slice(list);
-            port_in_offset.push(port_in_src.len() as u32);
-        }
-
-        let mut port_out_offset = Vec::with_capacity(n_ports + 1);
-        let mut port_out_tgt = Vec::new();
-        port_out_offset.push(0);
-        for list in &port_out_lists {
-            port_out_tgt.extend_from_slice(list);
-            port_out_offset.push(port_out_tgt.len() as u32);
         }
 
         // Precompute per-port single-edge fast-path tables and 1-byte IO bitmask:
@@ -472,8 +494,8 @@ impl CrossMinSnapshot {
             if in_len + out_len == 1 {
                 if out_len == 1 {
                     let other = port_out_tgt[out_start];
-                    let other_in_snap = (other as usize) < n_ports
-                        && port_refs_vec[other as usize].is_some();
+                    let other_in_snap =
+                        (other as usize) < n_ports && port_refs_vec[other as usize].is_some();
                     if other_in_snap && other != u32::MAX {
                         port_single_neighbor[pid] = other;
                         if !port_has_in_layer_edge[pid] && other < i32::MAX as u32 - 1 {
@@ -482,8 +504,8 @@ impl CrossMinSnapshot {
                     }
                 } else {
                     let other = port_in_src[in_start];
-                    let other_in_snap = (other as usize) < n_ports
-                        && port_refs_vec[other as usize].is_some();
+                    let other_in_snap =
+                        (other as usize) < n_ports && port_refs_vec[other as usize].is_some();
                     if other_in_snap && other != u32::MAX {
                         port_single_neighbor[pid] = other;
                         if !port_has_in_layer_edge[pid] && other < i32::MAX as u32 - 1 {
@@ -570,8 +592,16 @@ impl CrossMinSnapshot {
                 all_nodes_pure_ew_io = false;
             }
             node_is_pure_ew_io.push(pure_ew_io);
-            node_east_range.push(if east_s < east_e { (east_s, east_e) } else { (0, 0) });
-            node_west_range.push(if west_s < west_e { (west_s, west_e) } else { (0, 0) });
+            node_east_range.push(if east_s < east_e {
+                (east_s, east_e)
+            } else {
+                (0, 0)
+            });
+            node_west_range.push(if west_s < west_e {
+                (west_s, west_e)
+            } else {
+                (0, 0)
+            });
         }
 
         // Populate North/South crossing metadata only when requested and NorthSouthPort dummies exist.
@@ -656,8 +686,6 @@ impl CrossMinSnapshot {
         }
 
         CrossMinSnapshot {
-            node_map,
-            port_map,
             node_graph_id,
             node_layer,
             node_type: node_type_vec,
@@ -705,6 +733,8 @@ impl CrossMinSnapshot {
             port_in_src,
             port_out_offset,
             port_out_tgt,
+            node_map,
+            port_map,
             n_nodes: flat_node_idx,
             n_ports: n_ports as u32,
         }
@@ -720,14 +750,14 @@ impl CrossMinSnapshot {
     /// Get port's `graph_element().id` from its Arc pointer, without locking.
     #[inline]
     pub fn port_id(&self, port: &crate::org::eclipse::elk::alg::layered::graph::LPortRef) -> u32 {
-        let ptr = Arc::as_ptr(port) as usize;
+        let ptr = std::sync::Arc::as_ptr(port) as usize;
         self.port_map.get(&ptr).copied().unwrap_or(0)
     }
 
     /// Get node's `graph_element().id` (per-layer position) from its Arc pointer.
     #[inline]
     pub fn node_id(&self, node: &LNodeRef) -> u32 {
-        let ptr = Arc::as_ptr(node) as usize;
+        let ptr = std::sync::Arc::as_ptr(node) as usize;
         self.node_map
             .get(&ptr)
             .map(|&flat| self.node_graph_id[flat as usize])
@@ -737,7 +767,7 @@ impl CrossMinSnapshot {
     /// Get node's layer index from its Arc pointer.
     #[inline]
     pub fn node_layer_index(&self, node: &LNodeRef) -> u32 {
-        let ptr = Arc::as_ptr(node) as usize;
+        let ptr = std::sync::Arc::as_ptr(node) as usize;
         self.node_map
             .get(&ptr)
             .map(|&flat| self.node_layer[flat as usize])
@@ -747,7 +777,7 @@ impl CrossMinSnapshot {
     /// Get the flat (global) node index from its Arc pointer.
     #[inline]
     pub fn node_flat_index(&self, node: &LNodeRef) -> u32 {
-        let ptr = Arc::as_ptr(node) as usize;
+        let ptr = std::sync::Arc::as_ptr(node) as usize;
         self.node_map.get(&ptr).copied().unwrap_or(0)
     }
 
@@ -820,8 +850,7 @@ impl CrossMinSnapshot {
         let end = self.node_port_offset[ni + 1] as usize;
         let slots = &self.live_port_ids[base..end];
         assert_eq!(slots.len(), pids.len());
-        if !self.live_ports_side_dirty.load(Ordering::Relaxed)
-            && self.node_ports_sorted_by_side[ni]
+        if !self.live_ports_side_dirty.load(Ordering::Relaxed) && self.node_ports_sorted_by_side[ni]
         {
             let (es, ee) = self.node_east_range[ni];
             let (ws, we) = self.node_west_range[ni];
@@ -830,7 +859,9 @@ impl CrossMinSnapshot {
                 let s = es as usize - base;
                 let e = ee as usize - base;
                 if pids.len() < e
-                    || pids[s..e].iter().any(|&p| self.port_side_of(p) != PortSide::East)
+                    || pids[s..e]
+                        .iter()
+                        .any(|&p| self.port_side_of(p) != PortSide::East)
                 {
                     dirty = true;
                 }
@@ -839,7 +870,9 @@ impl CrossMinSnapshot {
                 let s = ws as usize - base;
                 let e = we as usize - base;
                 if pids.len() < e
-                    || pids[s..e].iter().any(|&p| self.port_side_of(p) != PortSide::West)
+                    || pids[s..e]
+                        .iter()
+                        .any(|&p| self.port_side_of(p) != PortSide::West)
                 {
                     dirty = true;
                 }

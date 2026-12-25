@@ -13,10 +13,10 @@ use org_eclipse_elk_core::org::eclipse::elk::core::options::port_side::PortSide;
 use org_eclipse_elk_core::org::eclipse::elk::core::options::size_constraint::SizeConstraint;
 use org_eclipse_elk_core::org::eclipse::elk::core::options::size_options::SizeOptions;
 use org_eclipse_elk_core::org::eclipse::elk::core::testing::TestController;
+use org_eclipse_elk_core::org::eclipse::elk::core::util::elk_trace::ElkTrace;
 use org_eclipse_elk_core::org::eclipse::elk::core::util::{
     BasicProgressMonitor, ElkUtil, EnumSet, IElkProgressMonitor,
 };
-use org_eclipse_elk_core::org::eclipse::elk::core::util::elk_trace::ElkTrace;
 
 use crate::org::eclipse::elk::alg::layered::components::ComponentsProcessor;
 use crate::org::eclipse::elk::alg::layered::compound::{
@@ -67,64 +67,65 @@ impl Drop for SplineCleanupGuard<'_> {
             let layerless = graph_guard.layerless_nodes().clone();
             drop(graph_guard);
 
-            let clear_node_edges = |node: &crate::org::eclipse::elk::alg::layered::graph::LNodeRef| {
-                let Some(node_guard) = node.try_lock() else {
-                    return;
-                };
-                let ports = node_guard.ports().clone();
-                drop(node_guard);
-                for port in ports {
-                    let Some(port_guard) = port.try_lock() else {
-                        continue;
+            let clear_node_edges =
+                |node: &crate::org::eclipse::elk::alg::layered::graph::LNodeRef| {
+                    let Some(node_guard) = node.try_lock() else {
+                        return;
                     };
-                    let edges = port_guard.outgoing_edges().clone();
-                    drop(port_guard);
-                    for edge in edges {
-                        let Some(mut edge_guard) = edge.try_lock() else {
+                    let ports = node_guard.ports().clone();
+                    drop(node_guard);
+                    for port in ports {
+                        let Some(port_guard) = port.try_lock() else {
                             continue;
                         };
-                        if let Some(segments) =
-                            edge_guard.get_property(InternalProperties::SPLINE_ROUTE_START)
-                        {
-                            edge_guard.set_property::<Vec<SplineSegmentRef>>(
-                                InternalProperties::SPLINE_ROUTE_START,
-                                None,
-                            );
-                            for seg in segments {
-                                if let Some(mut sg) = seg.try_lock() {
-                                    sg.source_port_owner = None;
-                                    sg.target_port_owner = None;
-                                    sg.source_node = None;
-                                    sg.target_node = None;
-                                    sg.source_port = None;
-                                    sg.target_port = None;
-                                    sg.left_ports.clear();
-                                    sg.right_ports.clear();
-                                    sg.edges.clear();
+                        let edges = port_guard.outgoing_edges().clone();
+                        drop(port_guard);
+                        for edge in edges {
+                            let Some(mut edge_guard) = edge.try_lock() else {
+                                continue;
+                            };
+                            if let Some(segments) =
+                                edge_guard.get_property(InternalProperties::SPLINE_ROUTE_START)
+                            {
+                                edge_guard.set_property::<Vec<SplineSegmentRef>>(
+                                    InternalProperties::SPLINE_ROUTE_START,
+                                    None,
+                                );
+                                for seg in segments {
+                                    if let Some(mut sg) = seg.try_lock() {
+                                        sg.source_port_owner = None;
+                                        sg.target_port_owner = None;
+                                        sg.source_node = None;
+                                        sg.target_node = None;
+                                        sg.source_port = None;
+                                        sg.target_port = None;
+                                        sg.left_ports.clear();
+                                        sg.right_ports.clear();
+                                        sg.edges.clear();
+                                    }
                                 }
                             }
-                        }
-                        if edge_guard
-                            .get_property(InternalProperties::SPLINE_EDGE_CHAIN)
-                            .is_some()
-                        {
-                            edge_guard.set_property::<Vec<LEdgeRef>>(
-                                InternalProperties::SPLINE_EDGE_CHAIN,
-                                None,
-                            );
-                        }
-                        if edge_guard
-                            .get_property(InternalProperties::SPLINE_SURVIVING_EDGE)
-                            .is_some()
-                        {
-                            edge_guard.set_property::<LEdgeRef>(
-                                InternalProperties::SPLINE_SURVIVING_EDGE,
-                                None,
-                            );
+                            if edge_guard
+                                .get_property(InternalProperties::SPLINE_EDGE_CHAIN)
+                                .is_some()
+                            {
+                                edge_guard.set_property::<Vec<LEdgeRef>>(
+                                    InternalProperties::SPLINE_EDGE_CHAIN,
+                                    None,
+                                );
+                            }
+                            if edge_guard
+                                .get_property(InternalProperties::SPLINE_SURVIVING_EDGE)
+                                .is_some()
+                            {
+                                edge_guard.set_property::<LEdgeRef>(
+                                    InternalProperties::SPLINE_SURVIVING_EDGE,
+                                    None,
+                                );
+                            }
                         }
                     }
-                }
-            };
+                };
 
             for layer in layers {
                 let Some(layer_guard) = layer.try_lock() else {
@@ -309,7 +310,8 @@ fn trace_node_positions(graph: &LGraph, stage: &str) {
             let margin_top = node_guard.margin().top;
             let margin_bottom = node_guard.margin().bottom;
             let has_in_layer_unit = node_guard
-                .get_property(InternalProperties::IN_LAYER_LAYOUT_UNIT).and_then(|value| value.upgrade())
+                .get_property(InternalProperties::IN_LAYER_LAYOUT_UNIT)
+                .and_then(|value| value.upgrade())
                 .is_some();
             let label_opt = node_guard.labels().first().map(|label| {
                 let label_guard = label.lock();
@@ -450,7 +452,9 @@ impl ElkLayered {
             if let Some(path) = directory {
                 let step = TRACE_STEP_COUNTER.get();
                 TRACE_STEP_COUNTER.set(step + 1);
-                if let Err(e) = trace_recorder::serialize_lgraph_snapshot(graph, step, processor_name, path) {
+                if let Err(e) =
+                    trace_recorder::serialize_lgraph_snapshot(graph, step, processor_name, path)
+                {
                     panic!("failed to write trace snapshot step={step} proc={processor_name}: {e}");
                 }
             }
@@ -636,7 +640,9 @@ impl ElkLayered {
             self.graph_configurator.prepare_graph_for_layout(graph);
             let processors = {
                 let guard = graph.lock();
-                guard.get_property(InternalProperties::PROCESSORS).unwrap_or_default()
+                guard
+                    .get_property(InternalProperties::PROCESSORS)
+                    .unwrap_or_default()
             };
             total_work += processors.len() as f32;
             graphs_and_algorithms.push(GraphAndAlgorithm {
@@ -749,14 +755,51 @@ impl ElkLayered {
 
         let monitor_progress = 1.0 / processors.len() as f32;
         let mut spline_cleanup = SplineCleanupGuard::new(std::slice::from_ref(lgraph));
+        let mut compact_complete = false;
 
-        for processor in processors.iter() {
+        for (processor_index, processor) in processors.iter().enumerate() {
             if monitor.is_canceled() {
                 return;
             }
 
+            let processor_name = processor.lock().type_name();
+            if compact_complete && !processor_name.ends_with("GraphTransformer") {
+                continue;
+            }
             let mut sub_monitor = monitor.sub_task(monitor_progress);
             self.run_processor_for_graph(lgraph, processor, sub_monitor.as_mut());
+
+            if processor_name.ends_with("NetworkSimplexLayerer")
+                && std::env::var_os("ELK_DISABLE_COMPACT_LAYOUT").is_none()
+            {
+                if monitor.is_canceled() {
+                    return;
+                }
+                let remaining_processors_supported = processors[processor_index + 1..]
+                    .iter()
+                    .all(|remaining| {
+                        let name = remaining.lock().type_name();
+                        crate::org::eclipse::elk::alg::layered::compact::supports_remaining_processor(
+                            name,
+                        )
+                    });
+                let mut graph = lgraph.lock();
+                if remaining_processors_supported
+                    && crate::org::eclipse::elk::alg::layered::compact::is_supported(&mut graph)
+                {
+                    if ElkTrace::global().phase_timing {
+                        eprintln!("compact_layout_start");
+                    }
+                    let mut compact_monitor = monitor.sub_task(monitor_progress);
+                    compact_complete = crate::org::eclipse::elk::alg::layered::compact::layout(
+                        &mut graph,
+                        compact_monitor.as_mut(),
+                    );
+                    if compact_complete && ElkTrace::global().phase_timing {
+                        eprintln!("compact_layout_done");
+                    }
+                }
+            }
         }
         spline_cleanup.disarm();
     }
