@@ -320,8 +320,9 @@ fn create_unbalanced(
         for &node in &segment.nodes {
             let layer = compact.nodes[node as usize].layer as usize;
             let node_data = &mut compact.nodes[node as usize];
-            node_data.position.y = uppermost + 0.0;
-            layer_sizes[layer] = uppermost + 0.0 + node_data.size.y + 0.0;
+            node_data.position.y = uppermost + node_data.margin.top;
+            layer_sizes[layer] =
+                uppermost + node_data.margin.top + node_data.size.y + node_data.margin.bottom;
             recent[layer] = Some(node);
         }
     }
@@ -618,11 +619,12 @@ fn merge_regions(
             if region1 != region2 {
                 let node1_extent = compact.nodes[node1].position.y
                     + compact.nodes[node1].size.y
-                    + 0.0
+                    + compact.nodes[node1].margin.bottom
                     + segments[region1].deflection
                     + neighbor.spacing;
-                let node2_extent =
-                    compact.nodes[node2].position.y - 0.0 + segments[region2].deflection;
+                let node2_extent = compact.nodes[node2].position.y
+                    - compact.nodes[node2].margin.top
+                    + segments[region2].deflection;
                 if node1_extent > node2_extent + threshold {
                     let weight_sum = segments[region1].weight + segments[region2].weight;
                     if weight_sum > 0 {
@@ -676,13 +678,13 @@ fn post_process(
                     compact.nodes[neighbor as usize].node_type,
                 );
                 compact.nodes[node as usize].position.y
-                    - 0.0
+                    - compact.nodes[node as usize].margin.top
                     - (compact.nodes[neighbor as usize].position.y
                         + compact.nodes[neighbor as usize].size.y
-                        + 0.0
+                        + compact.nodes[neighbor as usize].margin.bottom
                         + spacing)
             } else {
-                compact.nodes[node as usize].position.y - 0.0
+                compact.nodes[node as usize].position.y - compact.nodes[node as usize].margin.top
             };
             min_above = min_above.min(above);
             let below = if index + 1 < layer_nodes.len() {
@@ -692,10 +694,10 @@ fn post_process(
                     compact.nodes[neighbor as usize].node_type,
                 );
                 compact.nodes[neighbor as usize].position.y
-                    - 0.0
+                    - compact.nodes[neighbor as usize].margin.top
                     - (compact.nodes[node as usize].position.y
                         + compact.nodes[node as usize].size.y
-                        + 0.0
+                        + compact.nodes[node as usize].margin.bottom
                         + spacing)
             } else {
                 2.0 * compact.nodes[node as usize].position.y
@@ -787,12 +789,12 @@ pub(super) fn finish_geometry(compact: &mut CompactGraph, graph: &mut LGraph) {
         let mut width = 0.0f64;
         for &node in layer {
             let data = &compact.nodes[node as usize];
-            width = width.max(data.size.x + 0.0 + 0.0);
+            width = width.max(data.size.x + data.margin.left + data.margin.right);
         }
         let first = compact.nodes[layer[0] as usize].clone();
         let last = compact.nodes[*layer.last().unwrap() as usize].clone();
-        let top = first.position.y - 0.0;
-        let bottom = last.position.y + last.size.y + 0.0;
+        let top = first.position.y - first.margin.top;
+        let bottom = last.position.y + last.size.y + last.margin.bottom;
         let height = bottom - top;
         *graph.layers()[layer_index].lock().size() = KVector::with_values(width, height);
         min_y = min_y.min(top);
@@ -839,8 +841,14 @@ pub(super) fn finish_geometry(compact: &mut CompactGraph, graph: &mut LGraph) {
 }
 
 fn place_horizontally(compact: &mut CompactGraph, layer: &[u32], width: f64, offset: f64) {
-    let max_left = 0.0f64;
-    let max_right = 0.0f64;
+    let max_left = layer
+        .iter()
+        .map(|&node| compact.nodes[node as usize].margin.left)
+        .fold(0.0f64, f64::max);
+    let max_right = layer
+        .iter()
+        .map(|&node| compact.nodes[node as usize].margin.right)
+        .fold(0.0f64, f64::max);
 
     for &node in layer {
         let alignment = compact.nodes[node as usize].alignment;
@@ -873,10 +881,10 @@ fn place_horizontally(compact: &mut CompactGraph, layer: &[u32], width: f64, off
         } else if ratio < 0.5 {
             x += max_left * 2.0 * (0.5 - ratio);
         }
-        if x < 0.0 {
-            x = 0.0;
+        if x < data.margin.left {
+            x = data.margin.left;
         }
-        let maximum = width - 0.0 - data.size.x;
+        let maximum = width - data.margin.right - data.size.x;
         if x > maximum {
             x = maximum;
         }

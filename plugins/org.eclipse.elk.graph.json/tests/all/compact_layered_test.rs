@@ -26,16 +26,22 @@ fn options() -> Value {
 fn assert_generic_matches_compact(graph: Value) {
     let _exclusive = ENVIRONMENT.lock().unwrap();
     std::env::set_var("ELK_DISABLE_COMPACT_LAYOUT", "1");
-    let generic = layout_api::layout_json(&graph.to_string(), "{}").unwrap();
+    let graph_json = graph.to_string();
+    let generic = layout_api::layout_json(&graph_json, "{}").unwrap();
+    let mut generic_positions = Vec::new();
+    layout_api::layout_positions_json_into(&graph_json, "{}", &mut generic_positions).unwrap();
 
     std::env::remove_var("ELK_DISABLE_COMPACT_LAYOUT");
     let before = COMPACT_LAYOUT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
-    let compact = layout_api::layout_json(&graph.to_string(), "{}").unwrap();
+    let compact = layout_api::layout_json(&graph_json, "{}").unwrap();
+    let mut compact_positions = Vec::new();
+    layout_api::layout_positions_json_into(&graph_json, "{}", &mut compact_positions).unwrap();
 
     assert!(
         COMPACT_LAYOUT_COUNT.load(std::sync::atomic::Ordering::Relaxed) > before,
         "the compact path was not selected"
     );
+    assert_eq!(compact_positions, generic_positions);
     assert_eq!(compact, generic);
 }
 
@@ -84,11 +90,8 @@ fn compact_diamond_matches_generic_byte_for_byte() {
 }
 
 #[test]
-fn cycle_broken_edges_stay_on_the_generic_pipeline() {
-    let _exclusive = ENVIRONMENT.lock().unwrap();
-    std::env::remove_var("ELK_DISABLE_COMPACT_LAYOUT");
-    let before = COMPACT_LAYOUT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
-    let graph = json!({
+fn reversed_cycle_edges_match_generic_byte_for_byte() {
+    assert_generic_matches_compact(json!({
         "id": "root",
         "layoutOptions": options(),
         "children": [
@@ -99,22 +102,48 @@ fn cycle_broken_edges_stay_on_the_generic_pipeline() {
             {"id": "forward", "sources": ["0"], "targets": ["1"]},
             {"id": "backward", "sources": ["1"], "targets": ["0"]}
         ]
-    });
-    layout_api::layout_json(&graph.to_string(), "{}").unwrap();
-    assert_eq!(
-        COMPACT_LAYOUT_COUNT.load(std::sync::atomic::Ordering::Relaxed),
-        before
-    );
+    }));
 }
 
 #[test]
-fn self_loops_stay_on_the_generic_pipeline() {
+fn self_loops_match_generic_byte_for_byte() {
     let mut graph = chain_graph();
     graph["edges"]
         .as_array_mut()
         .unwrap()
         .push(json!({"id": "loop", "sources": ["1"], "targets": ["1"]}));
-    assert_generic_only(graph);
+    assert_generic_matches_compact(graph);
+}
+
+#[test]
+fn multiple_self_loops_match_generic_byte_for_byte() {
+    let mut graph = chain_graph();
+    graph["edges"].as_array_mut().unwrap().extend([
+        json!({"id": "loop0", "sources": ["0"], "targets": ["0"]}),
+        json!({"id": "loop1a", "sources": ["1"], "targets": ["1"]}),
+        json!({"id": "loop1b", "sources": ["1"], "targets": ["1"]}),
+    ]);
+    assert_generic_matches_compact(graph);
+}
+
+#[test]
+fn reversed_long_edge_cycle_match_generic_byte_for_byte() {
+    let mut graph = chain_graph();
+    graph["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "cycle", "sources": ["2"], "targets": ["1"]}));
+    assert_generic_matches_compact(graph);
+}
+
+#[test]
+fn self_loop_and_reversed_long_edge_cycle_match_generic_byte_for_byte() {
+    let mut graph = chain_graph();
+    graph["edges"].as_array_mut().unwrap().extend([
+        json!({"id": "loop", "sources": ["1"], "targets": ["1"]}),
+        json!({"id": "cycle", "sources": ["2"], "targets": ["1"]}),
+    ]);
+    assert_generic_matches_compact(graph);
 }
 
 #[test]

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod crossing;
 mod placement;
 
+use org_eclipse_elk_core::org::eclipse::elk::core::alg::i_layout_processor::ILayoutProcessor;
 use org_eclipse_elk_core::org::eclipse::elk::core::math::kvector::KVector;
 use org_eclipse_elk_core::org::eclipse::elk::core::options::alignment::Alignment;
 use org_eclipse_elk_core::org::eclipse::elk::core::options::core_options::CoreOptions;
@@ -23,7 +24,12 @@ use org_eclipse_elk_core::org::eclipse::elk::core::options::size_options::SizeOp
 use org_eclipse_elk_core::org::eclipse::elk::core::util::java_tim_sort::java_tim_sort;
 use org_eclipse_elk_core::org::eclipse::elk::core::util::{IElkProgressMonitor, Random};
 
-use crate::org::eclipse::elk::alg::layered::graph::{LGraph, LNodeRef, LPortRef, NodeType};
+use crate::org::eclipse::elk::alg::layered::graph::{
+    LGraph, LMargin, LNodeRef, LPortRef, NodeType,
+};
+use crate::org::eclipse::elk::alg::layered::intermediate::{
+    LabelAndNodeSizeProcessor, SelfLoopPortRestorer, SelfLoopRouter,
+};
 use crate::org::eclipse::elk::alg::layered::options::{
     CrossingMinimizationStrategy, GraphProperties, GreedySwitchType, InLayerConstraint,
     InternalProperties, LayerConstraint, LayeredOptions, NodePlacementStrategy, OrderingStrategy,
@@ -48,6 +54,9 @@ const SUPPORTED_REMAINING_PROCESSORS: &[&str] = &[
     "PolylineEdgeRouter",
     "LongEdgeJoiner",
     "ReversedEdgeRestorer",
+    "SelfLoopPortRestorer",
+    "SelfLoopRouter",
+    "SelfLoopPostProcessor",
     "EndLabelSorter",
     "GraphTransformer",
 ];
@@ -60,6 +69,17 @@ pub fn supports_remaining_processor(name: &str) -> bool {
         .any(|supported| name.ends_with(supported))
 }
 
+/// Processors whose post-P5 work must run after compact placement.
+pub fn executes_after_compact(name: &str) -> bool {
+    [
+        "GraphTransformer",
+        "ReversedEdgeRestorer",
+        "SelfLoopPostProcessor",
+    ]
+    .iter()
+    .any(|supported| name.ends_with(supported))
+}
+
 #[derive(Clone)]
 struct CompactNode {
     original: u32,
@@ -68,6 +88,7 @@ struct CompactNode {
     size: KVector,
     position: KVector,
     alignment: Alignment,
+    margin: LMargin,
 }
 
 impl CompactNode {
@@ -118,9 +139,12 @@ pub fn is_supported(graph: &mut LGraph) -> bool {
         .get_property(InternalProperties::GRAPH_PROPERTIES)
         .unwrap_or_default();
     if std::env::var_os("ELK_DISABLE_COMPACT_LAYOUT").is_some()
-        || graph_properties
-            .iter()
-            .any(|property| !matches!(property, GraphProperties::Hyperedges))
+        || graph_properties.iter().any(|property| {
+            !matches!(
+                property,
+                GraphProperties::Hyperedges | GraphProperties::SelfLoops
+            )
+        })
         || graph.parent_node().is_some()
         || !graph.layerless_nodes().is_empty()
         || graph.get_property(CoreOptions::DIRECTION) != Some(Direction::Down)
@@ -247,9 +271,6 @@ pub fn is_supported(graph: &mut LGraph) -> bool {
                 {
                     let edge_guard = edge.lock();
                     if !edge_guard.labels().is_empty()
-                        || edge_guard
-                            .get_property(InternalProperties::REVERSED)
-                            .unwrap_or(false)
                         || !edge_guard.bend_points_ref().is_empty()
                         || edge_guard
                             .get_property(CoreOptions::EDGE_THICKNESS)
@@ -283,11 +304,33 @@ pub fn is_supported(graph: &mut LGraph) -> bool {
 
 pub fn layout(graph: &mut LGraph, monitor: &mut dyn IElkProgressMonitor) -> bool {
     COMPACT_LAYOUT_COUNT.fetch_add(1, Ordering::Relaxed);
+    let has_self_loops = graph
+        .get_property(InternalProperties::GRAPH_PROPERTIES)
+        .unwrap_or_default()
+        .contains(&GraphProperties::SelfLoops);
     monitor.begin("Compact layered layout", 5.0);
     let trace = org_eclipse_elk_core::org::eclipse::elk::core::util::elk_trace::ElkTrace::global()
         .phase_timing;
     let mut step = trace.then(std::time::Instant::now);
     let mut compact = CompactGraph::build(graph);
+    if trace {
+        let auxiliary_nodes = compact
+            .edges
+            .iter()
+            .map(|edge| {
+                let source_layer = compact.nodes[compact.ports[edge.source as usize].owner as usize].layer;
+                let target_layer = compact.nodes[compact.ports[edge.target as usize].owner as usize].layer;
+                target_layer.saturating_sub(source_layer + 1) as u128
+            })
+            .sum::<u128>();
+        eprintln!(
+            "compact_initial nodes={} ports={} edges={} layers={} auxiliary_nodes={auxiliary_nodes}",
+            compact.nodes.len(),
+            compact.ports.len(),
+            compact.edges.len(),
+            compact.layers.len()
+        );
+    }
     if monitor.is_canceled() {
         monitor.done();
         return false;
@@ -306,6 +349,8 @@ pub fn layout(graph: &mut LGraph, monitor: &mut dyn IElkProgressMonitor) -> bool
         monitor.done();
         return false;
     }
+    compact.assign_port_sides();
+    compact.process_inverted_ports();
     step = trace.then(std::time::Instant::now);
     compact.sort_ports();
     if trace {
@@ -329,6 +374,16 @@ pub fn layout(graph: &mut LGraph, monitor: &mut dyn IElkProgressMonitor) -> bool
     if monitor.is_canceled() {
         monitor.done();
         return false;
+    }
+    if has_self_loops {
+        compact.transfer_order(graph);
+        let mut restorer_monitor = monitor.sub_task(1.0);
+        SelfLoopPortRestorer.process(graph, restorer_monitor.as_mut());
+        let mut sizing_monitor = monitor.sub_task(1.0);
+        LabelAndNodeSizeProcessor.process(graph, sizing_monitor.as_mut());
+        let mut router_monitor = monitor.sub_task(1.0);
+        SelfLoopRouter.process(graph, router_monitor.as_mut());
+        compact.synchronize_original_features();
     }
     step = trace.then(std::time::Instant::now);
     compact.place_nodes(graph);
@@ -443,6 +498,7 @@ impl CompactGraph {
                     alignment: node_guard
                         .get_property(LayeredOptions::ALIGNMENT)
                         .unwrap_or(Alignment::Center),
+                    margin: node_guard.margin().clone(),
                 });
                 compact.node_port_ids.reserve(node_guard.ports().len());
                 for port in node_guard.ports() {
@@ -544,8 +600,12 @@ impl CompactGraph {
     }
 
     fn split_edge(&mut self, edge_index: u32, target_layer: usize) {
-        let old_target = self.edges[edge_index as usize].target;
         let thickness = self.edges[edge_index as usize].thickness;
+        self.split_edge_with_thickness(edge_index, target_layer, thickness);
+    }
+
+    fn split_edge_with_thickness(&mut self, edge_index: u32, target_layer: usize, thickness: f64) {
+        let old_target = self.edges[edge_index as usize].target;
         let node_index = self.nodes.len() as u32;
         self.nodes.push(CompactNode {
             original: u32::MAX,
@@ -554,6 +614,7 @@ impl CompactGraph {
             size: KVector::with_values(0.0, thickness),
             position: KVector::new(),
             alignment: Alignment::Automatic,
+            margin: LMargin::new(),
         });
         self.layers[target_layer].push(node_index);
         let input = self.new_port(node_index, PortSide::West, thickness);
@@ -599,25 +660,72 @@ impl CompactGraph {
         index
     }
 
-    fn sort_ports(&mut self) {
+    fn assign_port_sides(&mut self) {
         for node_index in 0..self.nodes.len() {
-            let is_dummy = self.nodes[node_index].is_long_edge();
-            if !is_dummy {
-                for port_offset in self.node_port_offsets[node_index] as usize
-                    ..self.node_port_offsets[node_index + 1] as usize
+            if self.nodes[node_index].is_long_edge() {
+                continue;
+            }
+            for port_offset in self.node_port_offsets[node_index] as usize
+                ..self.node_port_offsets[node_index + 1] as usize
+            {
+                let port_index = self.node_port_ids[port_offset];
+                let port = &mut self.ports[port_index as usize];
+                port.side = if ((port.incoming_end - port.incoming_start) as isize
+                    - (port.outgoing_end - port.outgoing_start) as isize)
+                    < 0
                 {
-                    let port_index = self.node_port_ids[port_offset];
-                    let port = &mut self.ports[port_index as usize];
-                    port.side = if ((port.incoming_end - port.incoming_start) as isize
-                        - (port.outgoing_end - port.outgoing_start) as isize)
-                        < 0
-                    {
-                        PortSide::East
-                    } else {
-                        PortSide::West
-                    };
+                    PortSide::East
+                } else {
+                    PortSide::West
+                };
+                if port.original != u32::MAX {
+                    self.original_ports[port.original as usize]
+                        .lock()
+                        .set_side(port.side);
                 }
             }
+            let original = self.nodes[node_index].original;
+            if original != u32::MAX {
+                self.original_nodes[original as usize].lock().set_property(
+                    LayeredOptions::PORT_CONSTRAINTS,
+                    Some(PortConstraints::FixedSide),
+                );
+            }
+        }
+    }
+
+    fn process_inverted_ports(&mut self) {
+        for node_index in 0..self.nodes.len() {
+            if self.nodes[node_index].is_long_edge() {
+                continue;
+            }
+            let layer = self.nodes[node_index].layer as usize;
+            for port_index in self.ports_of(node_index).to_vec() {
+                match self.ports[port_index as usize].side {
+                    PortSide::East => {
+                        for edge_index in self.incoming(port_index).to_vec() {
+                            let source = self.edges[edge_index as usize].source;
+                            if self.ports[source as usize].owner != node_index as u32 {
+                                self.split_edge_with_thickness(edge_index, layer, 0.0);
+                            }
+                        }
+                    }
+                    PortSide::West => {
+                        for edge_index in self.outgoing(port_index).to_vec() {
+                            let target = self.edges[edge_index as usize].target;
+                            if self.ports[target as usize].owner != node_index as u32 {
+                                self.split_edge_with_thickness(edge_index, layer, 0.0);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn sort_ports(&mut self) {
+        for node_index in 0..self.nodes.len() {
             let start = self.node_port_offsets[node_index] as usize;
             let end = self.node_port_offsets[node_index + 1] as usize;
             let all_ports = &self.ports;
@@ -627,7 +735,7 @@ impl CompactGraph {
                 let second_side = all_ports[second as usize].side;
                 first_side.cmp(&second_side) as i32
             });
-            if !is_dummy {
+            if !self.nodes[node_index].is_long_edge() {
                 reverse_west_and_south(ports, all_ports);
             }
         }
@@ -643,25 +751,86 @@ impl CompactGraph {
         self.finish_geometry(graph);
     }
 
-    fn transfer(&mut self, graph: &mut LGraph) {
+    fn synchronize_original_features(&mut self) {
+        let old_offsets = std::mem::take(&mut self.node_port_offsets);
+        let old_port_ids = std::mem::take(&mut self.node_port_ids);
+        let mut port_map = FxHashMap::default();
+        for (index, port) in self.ports.iter().enumerate() {
+            if port.original != u32::MAX {
+                port_map.insert(
+                    std::sync::Arc::as_ptr(&self.original_ports[port.original as usize]) as usize,
+                    index as u32,
+                );
+            }
+        }
+        self.node_port_offsets.push(0);
+        for node_index in 0..self.nodes.len() {
+            let old_range = old_offsets[node_index] as usize..old_offsets[node_index + 1] as usize;
+            let original_node = self.nodes[node_index].original;
+            if original_node == u32::MAX {
+                self.node_port_ids
+                    .extend_from_slice(&old_port_ids[old_range]);
+            } else {
+                let original = &self.original_nodes[original_node as usize];
+                let (size, margin, original_ports) = {
+                    let mut guard = original.lock();
+                    (
+                        *guard.shape().size_ref(),
+                        guard.margin().clone(),
+                        guard.ports().clone(),
+                    )
+                };
+                self.nodes[node_index].size = size;
+                self.nodes[node_index].margin = margin;
+                for original_port in original_ports {
+                    let key = std::sync::Arc::as_ptr(&original_port) as usize;
+                    let port_index = if let Some(&index) = port_map.get(&key) {
+                        index
+                    } else {
+                        let original_index = self.original_ports.len() as u32;
+                        let index = self.ports.len() as u32;
+                        self.original_ports.push(original_port.clone());
+                        let (side, position) = {
+                            let mut guard = original_port.lock();
+                            (guard.side(), *guard.shape().position_ref())
+                        };
+                        self.ports.push(CompactPort {
+                            original: original_index,
+                            owner: node_index as u32,
+                            side,
+                            position,
+                            incoming_start: self.port_in_edges.len() as u32,
+                            incoming_end: self.port_in_edges.len() as u32,
+                            outgoing_start: self.port_out_edges.len() as u32,
+                            outgoing_end: self.port_out_edges.len() as u32,
+                        });
+                        port_map.insert(key, index);
+                        index
+                    };
+                    let (side, position) = {
+                        let mut guard = original_port.lock();
+                        (guard.side(), *guard.shape().position_ref())
+                    };
+                    self.ports[port_index as usize].side = side;
+                    self.ports[port_index as usize].position = position;
+                    self.node_port_ids.push(port_index);
+                }
+            }
+            self.node_port_offsets.push(self.node_port_ids.len() as u32);
+        }
+    }
+
+    fn transfer_order(&self, graph: &mut LGraph) {
         for (node_index, node) in self.nodes.iter().enumerate() {
             if node.original == u32::MAX {
                 continue;
             }
             let original = &self.original_nodes[node.original as usize];
             let mut original_guard = original.lock();
-            *original_guard.shape().position() = node.position;
             original_guard.shape().graph_element().id = self.layers[node.layer as usize]
                 .iter()
                 .position(|&candidate| candidate == node_index as u32)
                 .unwrap_or(0) as i32;
-            for &port_index in self.ports_of(node_index) {
-                let port = &self.ports[port_index as usize];
-                let original_port = &self.original_ports[port.original as usize];
-                let mut port_guard = original_port.lock();
-                *port_guard.shape().position() = port.position;
-                port_guard.set_side(port.side);
-            }
             original_guard.ports_mut().clear();
             original_guard
                 .ports_mut()
@@ -684,6 +853,25 @@ impl CompactGraph {
                     (index != u32::MAX).then(|| self.original_nodes[index as usize].clone())
                 }));
         }
+    }
+
+    fn transfer(&mut self, graph: &mut LGraph) {
+        for (node_index, node) in self.nodes.iter().enumerate() {
+            if node.original == u32::MAX {
+                continue;
+            }
+            let original = &self.original_nodes[node.original as usize];
+            let mut original_guard = original.lock();
+            *original_guard.shape().position() = node.position;
+            for &port_index in self.ports_of(node_index) {
+                let port = &self.ports[port_index as usize];
+                let original_port = &self.original_ports[port.original as usize];
+                let mut port_guard = original_port.lock();
+                *port_guard.shape().position() = port.position;
+                port_guard.set_side(port.side);
+            }
+        }
+        self.transfer_order(graph);
     }
 }
 

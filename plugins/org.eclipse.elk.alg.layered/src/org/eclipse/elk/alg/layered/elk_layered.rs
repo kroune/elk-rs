@@ -763,7 +763,11 @@ impl ElkLayered {
             }
 
             let processor_name = processor.lock().type_name();
-            if compact_complete && !processor_name.ends_with("GraphTransformer") {
+            if compact_complete
+                && !crate::org::eclipse::elk::alg::layered::compact::executes_after_compact(
+                    processor_name,
+                )
+            {
                 continue;
             }
             let mut sub_monitor = monitor.sub_task(monitor_progress);
