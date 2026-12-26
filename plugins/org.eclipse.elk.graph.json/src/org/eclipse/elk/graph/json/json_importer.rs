@@ -230,6 +230,7 @@ pub struct JsonImporter {
     vertical_compacted_parent_keys: Vec<usize>,
     root_include_children_hint: bool,
     input_model: Option<Rc<RefCell<Value>>>,
+    positions_model: Option<Vec<Value>>,
 }
 
 impl JsonImporter {
@@ -289,6 +290,10 @@ impl JsonImporter {
         self.input_model.clone()
     }
 
+    pub(crate) fn uncontained_edges(&self) -> Vec<ElkEdgeRef> {
+        self.uncontained_edges.clone()
+    }
+
     pub fn transfer_layout(&mut self, graph: &ElkNodeRef) -> JsonResult<()> {
         let model = self
             .input_model
@@ -345,7 +350,8 @@ impl JsonImporter {
         };
         let include_children_hint = self.has_include_children_option(root_obj);
 
-        let Some(index) = self.collect_stream_index(graph, &json_root, include_children_hint)?
+        let Some(index) =
+            self.collect_stream_index(graph, &json_root, include_children_hint, false)?
         else {
             return Ok(false);
         };
@@ -362,6 +368,88 @@ impl JsonImporter {
         Ok(true)
     }
 
+    /// Prepare positions-only transfer before layout and release the JSON DOM
+    /// when the direct path is known to apply.
+    pub(crate) fn prepare_positions_model(&mut self, graph: &ElkNodeRef) -> JsonResult<bool> {
+        if !serde_json_map_is_sorted()
+            || !self.edge_section_ptr_map.is_empty()
+            || ElkTrace::global().json_edge_adjust
+        {
+            return Ok(false);
+        }
+        let model = self
+            .input_model
+            .clone()
+            .ok_or_else(|| JsonImportException::new("No input model available."))?;
+        let (index, ids) = {
+            let json_root = model.borrow();
+            let Some(root_obj) = json_root.as_object() else {
+                return Ok(false);
+            };
+            let include_children_hint = self.has_include_children_option(root_obj);
+            let Some(index) =
+                self.collect_stream_index(graph, &json_root, include_children_hint, true)?
+            else {
+                return Ok(false);
+            };
+            if index.root_children.iter().any(Option::is_none) {
+                return Ok(false);
+            }
+            let ids = root_obj
+                .get("children")
+                .and_then(Value::as_array)
+                .map(|children| {
+                    children
+                        .iter()
+                        .map(|child| child.get("id").cloned().unwrap_or(Value::Null))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            (index, ids)
+        };
+        let output_indices = index
+            .root_children
+            .iter()
+            .enumerate()
+            .filter_map(|(child_index, node)| {
+                node.as_ref()
+                    .map(|node| (Rc::as_ptr(node) as usize, child_index as u32))
+            })
+            .collect();
+        org_eclipse_elk_alg_layered::org::eclipse::elk::alg::layered::compact::set_positions_output_indices(
+            output_indices,
+        );
+        self.positions_model = Some(ids);
+        self.release_positions_import_scratch();
+        self.input_model = None;
+        Ok(true)
+    }
+
+    fn release_positions_import_scratch(&mut self) {
+        self.node_id_map.clear();
+        self.node_ptr_map.clear();
+        self.port_ptr_map.clear();
+        self.edge_ptr_map.clear();
+        self.edge_section_ptr_map.clear();
+        self.label_ptr_map.clear();
+        self.node_ids_by_key.clear();
+        self.port_ids_by_key.clear();
+        self.edge_ids_by_key.clear();
+        self.edge_section_ids_by_key.clear();
+        self.edge_original_parent.clear();
+        self.global_x_map.get_mut().clear();
+        self.global_y_map.get_mut().clear();
+        self.shape_coords_map.clear();
+        self.edge_coords_map.clear();
+        self.inside_self_loop_node_x_delta.clear();
+        self.shifted_east_port_x_delta.clear();
+        self.compacted_vertical_node_y_delta.clear();
+        self.shifted_south_port_y_delta.clear();
+        self.passthrough_compacted_parent_keys.clear();
+        self.vertical_compacted_parent_keys.clear();
+        self.root_include_children_hint = false;
+    }
+
     /// Stream only the root children's `id`, `x`, and `y` fields without
     /// materializing the laid-out graph or its JSON representation.
     pub(crate) fn try_transfer_and_serialize_positions_into(
@@ -375,6 +463,12 @@ impl JsonImporter {
         {
             return Ok(false);
         }
+        if let Some(ids) = &self.positions_model {
+            if let Some(results) = org_eclipse_elk_alg_layered::org::eclipse::elk::alg::layered::compact::take_positions_results() {
+                return Self::write_position_results(&results, ids, out);
+            }
+            return Self::write_root_positions(graph, ids, out);
+        }
         let model = self
             .input_model
             .clone()
@@ -384,25 +478,99 @@ impl JsonImporter {
             return Ok(false);
         };
         let include_children_hint = self.has_include_children_option(root_obj);
-        let Some(index) = self.collect_stream_index(graph, &json_root, include_children_hint)?
+        let Some(index) =
+            self.collect_stream_index(graph, &json_root, include_children_hint, true)?
         else {
             return Ok(false);
         };
-        let root_children_json = root_obj
+        let ids = root_obj
             .get("children")
             .and_then(Value::as_array)
-            .ok_or_else(|| JsonImportException::new("Expected a children array."))?;
+            .ok_or_else(|| JsonImportException::new("Expected a children array."))?
+            .iter()
+            .map(|child| child.get("id").cloned().unwrap_or(Value::Null))
+            .collect::<Vec<_>>();
+        Self::write_positions_index(&index, &ids, out)
+    }
+
+    fn write_position_results(
+        results: &[(u32, f64, f64)],
+        ids: &[Value],
+        out: &mut Vec<u8>,
+    ) -> JsonResult<bool> {
+        if results.len() != ids.len() {
+            return Err(JsonImportError::from(JsonImportException::new(format!(
+                "Compact positions count {} does not match root children {}",
+                results.len(),
+                ids.len()
+            ))));
+        }
+        let mut positions: Vec<Option<Value>> = ids.iter().map(|_| None).collect();
+        for &(index, x, y) in results {
+            let Some(slot) = positions.get_mut(index as usize) else {
+                return Err(JsonImportError::from(JsonImportException::new(
+                    "Compact position index is out of range",
+                )));
+            };
+            if slot.is_some() {
+                return Err(JsonImportError::from(JsonImportException::new(
+                    "Duplicate compact position index",
+                )));
+            }
+            *slot = Some(serde_json::json!({"id": ids[index as usize], "x": x, "y": y}));
+        }
+        let positions = positions
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| JsonImportException::new("Missing compact position"))?;
+        out.clear();
+        write_json_value_js(out, &Value::Array(positions)).map_err(|err| {
+            JsonImportException::new(format!("Failed to serialize positions JSON: {err}"))
+        })?;
+        Ok(true)
+    }
+
+    fn write_root_positions(
+        graph: &ElkNodeRef,
+        ids: &[Value],
+        out: &mut Vec<u8>,
+    ) -> JsonResult<bool> {
+        let children = graph
+            .borrow_mut()
+            .children()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        if children.len() != ids.len() {
+            return Ok(false);
+        }
+        let positions = children
+            .iter()
+            .enumerate()
+            .map(|(index, node)| {
+                let mut node = node.borrow_mut();
+                let shape = node.connectable().shape();
+                serde_json::json!({"id": ids[index], "x": shape.x(), "y": shape.y()})
+            })
+            .collect();
+        out.clear();
+        write_json_value_js(out, &Value::Array(positions)).map_err(|err| {
+            JsonImportException::new(format!("Failed to serialize positions JSON: {err}"))
+        })?;
+        Ok(true)
+    }
+
+    fn write_positions_index(
+        index: &StreamIndex,
+        ids: &[Value],
+        out: &mut Vec<u8>,
+    ) -> JsonResult<bool> {
         let mut positions = Vec::with_capacity(index.root_children.len());
         for (child_index, node) in index.root_children.iter().enumerate() {
             let Some(node) = node else {
                 return Ok(false);
             };
-            let id = root_children_json
-                .get(child_index)
-                .and_then(Value::as_object)
-                .and_then(|child| child.get("id"))
-                .cloned()
-                .unwrap_or(Value::Null);
+            let id = ids.get(child_index).cloned().unwrap_or(Value::Null);
             let (x, y) = {
                 let mut node = node.borrow_mut();
                 let shape = node.connectable().shape();
@@ -422,6 +590,7 @@ impl JsonImporter {
         root: &ElkNodeRef,
         json_root: &Value,
         include_children_hint: bool,
+        root_children_only: bool,
     ) -> JsonResult<Option<StreamIndex>> {
         let root_obj = json_root
             .as_object()
@@ -431,7 +600,11 @@ impl JsonImporter {
 
         let mut index = StreamIndex {
             root_children: vec![None; root_children_json.map_or(0, Vec::len)],
-            root_edges: vec![None; root_edges_json.map_or(0, Vec::len)],
+            root_edges: if root_children_only {
+                Vec::new()
+            } else {
+                vec![None; root_edges_json.map_or(0, Vec::len)]
+            },
             nodes: FxHashMap::default(),
             ports: FxHashMap::default(),
             edges: FxHashMap::default(),
@@ -518,7 +691,9 @@ impl JsonImporter {
                     index.root_children[*i] = Some(node.clone());
                 }
                 _ => {
-                    index.nodes.insert(path.clone(), node.clone());
+                    if !root_children_only {
+                        index.nodes.insert(path.clone(), node.clone());
+                    }
                 }
             }
 
@@ -541,7 +716,9 @@ impl JsonImporter {
                 if coord_override {
                     return Ok(None);
                 }
-                index.labels.insert(lpath.clone(), label);
+                if !root_children_only {
+                    index.labels.insert(lpath.clone(), label);
+                }
             }
 
             for port in ports {
@@ -571,7 +748,9 @@ impl JsonImporter {
                 if coord_override {
                     return Ok(None);
                 }
-                index.ports.insert(ppath.clone(), port);
+                if !root_children_only {
+                    index.ports.insert(ppath.clone(), port);
+                }
                 for label in port_labels {
                     let lkey = label_key(&label);
                     let lpath = self
@@ -591,7 +770,9 @@ impl JsonImporter {
                     if ov {
                         return Ok(None);
                     }
-                    index.labels.insert(lpath.clone(), label);
+                    if !root_children_only {
+                        index.labels.insert(lpath.clone(), label);
+                    }
                 }
             }
 
@@ -656,7 +837,9 @@ impl JsonImporter {
                         index.root_edges[*i] = Some(edge);
                     }
                     _ => {
-                        index.edges.insert(epath.clone(), edge);
+                        if !root_children_only {
+                            index.edges.insert(epath.clone(), edge);
+                        }
                     }
                 }
                 for label in edge_labels {
@@ -678,7 +861,9 @@ impl JsonImporter {
                     if ov {
                         return Ok(None);
                     }
-                    index.labels.insert(lpath.clone(), label);
+                    if !root_children_only {
+                        index.labels.insert(lpath.clone(), label);
+                    }
                 }
             }
 
@@ -1230,6 +1415,7 @@ impl JsonImporter {
         self.passthrough_compacted_parent_keys.clear();
         self.vertical_compacted_parent_keys.clear();
         self.root_include_children_hint = false;
+        self.positions_model = None;
     }
 
     fn transform_child_nodes(

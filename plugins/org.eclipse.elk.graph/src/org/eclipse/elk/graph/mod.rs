@@ -236,6 +236,12 @@ impl NodeChildList {
         Some(child)
     }
 
+    pub fn clear(&mut self) {
+        for child in std::mem::take(&mut self.items) {
+            child.borrow_mut().parent = None;
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -302,6 +308,12 @@ impl NodePortList {
         let port = self.items.remove(index);
         port.borrow_mut().parent = None;
         Some(port)
+    }
+
+    pub fn clear(&mut self) {
+        for port in std::mem::take(&mut self.items) {
+            port.borrow_mut().parent = None;
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -398,6 +410,12 @@ impl NodeEdgeList {
         Some(edge)
     }
 
+    pub fn clear(&mut self) {
+        for edge in std::mem::take(&mut self.items) {
+            edge.borrow_mut().containing_node = None;
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -433,7 +451,11 @@ impl EdgeEndpointList {
 
     pub fn add(&mut self, shape: ElkConnectableShapeRef) {
         self.items.retain(|item| item.upgrade().is_some());
-        if self.items.iter().any(|item| item.upgrade().is_some_and(|item| item.ptr_eq(&shape))) {
+        if self
+            .items
+            .iter()
+            .any(|item| item.upgrade().is_some_and(|item| item.ptr_eq(&shape)))
+        {
             return;
         }
         self.items.push(shape.downgrade());
@@ -461,21 +483,33 @@ impl EdgeEndpointList {
 
     fn add_internal(&mut self, shape: ElkConnectableShapeRef) {
         self.items.retain(|item| item.upgrade().is_some());
-        if !self.items.iter().any(|item| item.upgrade().is_some_and(|item| item.ptr_eq(&shape))) {
+        if !self
+            .items
+            .iter()
+            .any(|item| item.upgrade().is_some_and(|item| item.ptr_eq(&shape)))
+        {
             self.items.push(shape.downgrade());
         }
     }
 
     fn remove_internal(&mut self, shape: &ElkConnectableShapeRef) {
-        if let Some(index) = self.items.iter().position(|item| item.upgrade().is_some_and(|item| item.ptr_eq(shape))) {
+        if let Some(index) = self
+            .items
+            .iter()
+            .position(|item| item.upgrade().is_some_and(|item| item.ptr_eq(shape)))
+        {
             self.items.remove(index);
         }
     }
 
     pub fn remove_at(&mut self, index: usize) -> Option<ElkConnectableShapeRef> {
-        let index = self.items.iter().enumerate()
+        let index = self
+            .items
+            .iter()
+            .enumerate()
             .filter(|(_, shape)| shape.upgrade().is_some())
-            .nth(index).map(|(index, _)| index)?;
+            .nth(index)
+            .map(|(index, _)| index)?;
         let shape = self.items.remove(index).upgrade()?;
         if let Some(edge) = self.owner.upgrade() {
             match self.kind {
@@ -517,7 +551,9 @@ impl EdgeEndpointList {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = ElkConnectableShapeRef> + '_ {
-        self.items.iter().filter_map(ElkConnectableShapeWeak::upgrade)
+        self.items
+            .iter()
+            .filter_map(ElkConnectableShapeWeak::upgrade)
     }
 }
 
@@ -1028,7 +1064,10 @@ impl ElkEdge {
         {
             let mut edge_mut = edge.borrow_mut();
             if !edge_mut.sources.items.is_empty() {
-                edge_mut.sources.items.retain(|item| item.upgrade().is_some());
+                edge_mut
+                    .sources
+                    .items
+                    .retain(|item| item.upgrade().is_some());
                 if edge_mut
                     .sources
                     .items
@@ -1054,7 +1093,10 @@ impl ElkEdge {
         {
             let mut edge_mut = edge.borrow_mut();
             if !edge_mut.targets.items.is_empty() {
-                edge_mut.targets.items.retain(|item| item.upgrade().is_some());
+                edge_mut
+                    .targets
+                    .items
+                    .retain(|item| item.upgrade().is_some());
                 if edge_mut
                     .targets
                     .items

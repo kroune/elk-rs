@@ -742,6 +742,7 @@ impl ElkLayered {
     }
 
     fn layout_component(&mut self, lgraph: &LGraphRef, monitor: &mut dyn IElkProgressMonitor) {
+        crate::org::eclipse::elk::alg::layered::compact::set_positions_component_compact(false);
         let processors = {
             let graph_guard = lgraph.lock();
             graph_guard
@@ -753,6 +754,11 @@ impl ElkLayered {
             return;
         }
 
+        if crate::org::eclipse::elk::alg::layered::compact::positions_output_enabled()
+            && std::env::var_os("ELK_DISABLE_COMPACT_LAYOUT").is_none()
+        {
+            crate::org::eclipse::elk::alg::layered::compact::release_positions_model();
+        }
         let monitor_progress = 1.0 / processors.len() as f32;
         let mut spline_cleanup = SplineCleanupGuard::new(std::slice::from_ref(lgraph));
         let mut compact_complete = false;
@@ -764,9 +770,12 @@ impl ElkLayered {
 
             let processor_name = processor.lock().type_name();
             if compact_complete
-                && !crate::org::eclipse::elk::alg::layered::compact::executes_after_compact(
+                && (!crate::org::eclipse::elk::alg::layered::compact::executes_after_compact(
                     processor_name,
-                )
+                ) || (processor_name.ends_with("ReversedEdgeRestorer")
+                    && crate::org::eclipse::elk::alg::layered::compact::skip_postprocessors(
+                        lgraph,
+                    )))
             {
                 continue;
             }
@@ -799,6 +808,9 @@ impl ElkLayered {
                         &mut graph,
                         compact_monitor.as_mut(),
                     );
+                    if compact_complete {
+                        crate::org::eclipse::elk::alg::layered::compact::set_positions_component_compact(true);
+                    }
                     if compact_complete && ElkTrace::global().phase_timing {
                         eprintln!("compact_layout_done");
                     }

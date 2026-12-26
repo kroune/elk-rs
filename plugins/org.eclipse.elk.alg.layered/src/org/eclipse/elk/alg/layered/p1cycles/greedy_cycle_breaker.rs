@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -13,7 +13,9 @@ static DEBUG_CYCLE_RANDOM_PREFETCH: LazyLock<Option<usize>> = LazyLock::new(|| {
         .and_then(|value| value.parse::<usize>().ok())
 });
 static DEBUG_CYCLE_FORCE_REVERSE_ORIGINS: LazyLock<Option<HashSet<usize>>> = LazyLock::new(|| {
-    let raw = ElkTrace::global().debug_cycle_force_reverse_origins.as_ref()?;
+    let raw = ElkTrace::global()
+        .debug_cycle_force_reverse_origins
+        .as_ref()?;
     let values = raw
         .split(',')
         .filter_map(|token| token.trim().parse::<usize>().ok())
@@ -30,8 +32,8 @@ use org_eclipse_elk_core::org::eclipse::elk::core::alg::layout_processor_configu
 use org_eclipse_elk_core::org::eclipse::elk::core::util::{IElkProgressMonitor, Random};
 
 use crate::org::eclipse::elk::alg::layered::graph::{LEdgeRef, LGraph, LNodeRef, LPortRef};
-use crate::org::eclipse::elk::alg::layered::options::internal_properties::Origin;
 use crate::org::eclipse::elk::alg::layered::intermediate::IntermediateProcessorStrategy;
+use crate::org::eclipse::elk::alg::layered::options::internal_properties::Origin;
 use crate::org::eclipse::elk::alg::layered::options::{
     GroupOrderStrategy, InternalProperties, LayeredOptions,
 };
@@ -54,6 +56,30 @@ struct FlatAdjEdge {
     neighbor: u32,
     weight: i32,
     is_target: bool,
+}
+
+fn insert_outflow_candidate(
+    candidates: &mut BTreeMap<i32, BTreeSet<usize>>,
+    index: usize,
+    outflow: i32,
+) {
+    candidates.entry(outflow).or_default().insert(index);
+}
+
+fn remove_outflow_candidate(
+    candidates: &mut BTreeMap<i32, BTreeSet<usize>>,
+    index: usize,
+    outflow: i32,
+) {
+    let remove_group = if let Some(group) = candidates.get_mut(&outflow) {
+        group.remove(&index);
+        group.is_empty()
+    } else {
+        false
+    };
+    if remove_group {
+        candidates.remove(&outflow);
+    }
 }
 
 pub struct GreedyCycleBreaker {
@@ -165,12 +191,20 @@ impl GreedyCycleBreaker {
     }
 
     #[inline]
-    fn update_neighbors_flat(&mut self, node_idx: usize, adj_off: &[usize], adj_data: &[FlatAdjEdge]) {
+    fn update_neighbors_flat(
+        &mut self,
+        node_idx: usize,
+        adj_off: &[usize],
+        adj_data: &[FlatAdjEdge],
+        candidates: &mut BTreeMap<i32, BTreeSet<usize>>,
+    ) {
         for &edge in &adj_data[adj_off[node_idx]..adj_off[node_idx + 1]] {
             let index = edge.neighbor as usize;
             if self.mark[index] != 0 {
                 continue;
             }
+            let old_outflow = self.outdeg[index] - self.indeg[index];
+            remove_outflow_candidate(candidates, index, old_outflow);
             if edge.is_target {
                 self.indeg[index] -= edge.weight;
                 if self.indeg[index] <= 0 && self.outdeg[index] > 0 {
@@ -182,6 +216,7 @@ impl GreedyCycleBreaker {
                     self.sinks.push_back(index);
                 }
             }
+            insert_outflow_candidate(candidates, index, self.outdeg[index] - self.indeg[index]);
         }
     }
 
@@ -225,9 +260,7 @@ impl GreedyCycleBreaker {
                     ));
                 }
                 crate::org::eclipse::elk::alg::layered::graph::LEdge::reverse(
-                    edge,
-                    rev_graph,
-                    true,
+                    edge, rev_graph, true,
                 );
                 any_reversed = true;
             }
@@ -385,36 +418,44 @@ impl ILayoutPhase<LayeredPhases, LGraph> for GreedyCycleBreaker {
         let mut next_right: i32 = -1;
         let mut next_left: i32 = 1;
         let mut max_nodes: Vec<usize> = Vec::new();
+        let mut outflow_candidates = BTreeMap::new();
+        for index in 0..unprocessed_total {
+            insert_outflow_candidate(
+                &mut outflow_candidates,
+                index,
+                self.outdeg[index] - self.indeg[index],
+            );
+        }
 
         while unprocessed > 0 {
             while let Some(sink) = self.sinks.pop_front() {
                 self.mark[sink] = next_right;
                 next_right -= 1;
-                self.update_neighbors_flat(sink, &adj_off, &adj_data);
+                remove_outflow_candidate(
+                    &mut outflow_candidates,
+                    sink,
+                    self.outdeg[sink] - self.indeg[sink],
+                );
+                self.update_neighbors_flat(sink, &adj_off, &adj_data, &mut outflow_candidates);
                 unprocessed -= 1;
             }
 
             while let Some(source) = self.sources.pop_front() {
                 self.mark[source] = next_left;
                 next_left += 1;
-                self.update_neighbors_flat(source, &adj_off, &adj_data);
+                remove_outflow_candidate(
+                    &mut outflow_candidates,
+                    source,
+                    self.outdeg[source] - self.indeg[source],
+                );
+                self.update_neighbors_flat(source, &adj_off, &adj_data, &mut outflow_candidates);
                 unprocessed -= 1;
             }
 
             if unprocessed > 0 {
-                let mut max_outflow = i32::MIN;
                 max_nodes.clear();
-                for index in 0..unprocessed_total {
-                    if self.mark[index] == 0 {
-                        let outflow = self.outdeg[index] - self.indeg[index];
-                        if outflow >= max_outflow {
-                            if outflow > max_outflow {
-                                max_nodes.clear();
-                                max_outflow = outflow;
-                            }
-                            max_nodes.push(index);
-                        }
-                    }
+                if let Some((_, candidates)) = outflow_candidates.last_key_value() {
+                    max_nodes.extend(candidates.iter().copied());
                 }
 
                 if let Some(max_idx) =
@@ -422,7 +463,17 @@ impl ILayoutPhase<LayeredPhases, LGraph> for GreedyCycleBreaker {
                 {
                     self.mark[max_idx] = next_left;
                     next_left += 1;
-                    self.update_neighbors_flat(max_idx, &adj_off, &adj_data);
+                    remove_outflow_candidate(
+                        &mut outflow_candidates,
+                        max_idx,
+                        self.outdeg[max_idx] - self.indeg[max_idx],
+                    );
+                    self.update_neighbors_flat(
+                        max_idx,
+                        &adj_off,
+                        &adj_data,
+                        &mut outflow_candidates,
+                    );
                     unprocessed -= 1;
                 }
             }
@@ -464,8 +515,12 @@ fn trace_reversal_entry(
                 Origin::ElkEdge(origin_id) => Some(origin_id),
                 _ => None,
             });
-        let source_port_origin = edge_guard.source().and_then(|port| trace_port_origin(&port));
-        let target_port_origin = edge_guard.target().and_then(|port| trace_port_origin(&port));
+        let source_port_origin = edge_guard
+            .source()
+            .and_then(|port| trace_port_origin(&port));
+        let target_port_origin = edge_guard
+            .target()
+            .and_then(|port| trace_port_origin(&port));
         (edge_origin, source_port_origin, target_port_origin)
     };
 

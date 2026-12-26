@@ -1,8 +1,8 @@
+use org_eclipse_elk_graph::org::eclipse::elk::graph::util::elk_mutex::Mutex;
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use org_eclipse_elk_graph::org::eclipse::elk::graph::util::elk_mutex::Mutex;
 
 use org_eclipse_elk_graph::org::eclipse::elk::graph::properties::{MapPropertyHolder, Property};
 use org_eclipse_elk_graph::org::eclipse::elk::graph::{ElkGraphElementRef, ElkNodeRef};
@@ -123,6 +123,36 @@ impl Random {
         }
     }
 
+    /// Returns the real LCG state for single-threaded algorithm loops.
+    /// Mocked or traced generators must keep using the shared implementation.
+    #[doc(hidden)]
+    pub fn try_local_state(&self) -> Option<u64> {
+        if random_trace_enabled()
+            || self.mock_next_boolean.lock().is_some()
+            || self.mock_double_sequence.lock().is_some()
+        {
+            None
+        } else {
+            Some(*self.state.lock())
+        }
+    }
+
+    /// Restores a state produced by [`Random::next_with_state`].
+    #[doc(hidden)]
+    pub fn set_local_state(&mut self, state: u64) {
+        *self.state.lock() = state;
+    }
+
+    /// Advances a local Java-compatible LCG without locking or tracing.
+    #[doc(hidden)]
+    pub fn next_with_state(state: &mut u64, bits: u32) -> u32 {
+        *state = state
+            .wrapping_mul(Self::MULTIPLIER)
+            .wrapping_add(Self::ADDEND)
+            & Self::MASK;
+        (*state >> (48 - bits)) as u32
+    }
+
     pub fn set_seed(&mut self, seed: u64) {
         let scrambled = (seed ^ Self::MULTIPLIER) & Self::MASK;
         {
@@ -226,14 +256,18 @@ impl Random {
     }
 
     fn next(&mut self, bits: u32) -> u32 {
-        let mut state = self.state.lock();        *state = (state
+        let mut state = self.state.lock();
+        *state = (state
             .wrapping_mul(Self::MULTIPLIER)
             .wrapping_add(Self::ADDEND))
             & Self::MASK;
         let value = (*state >> (48 - bits)) as u32;
         if random_trace_enabled() {
             let n = RANDOM_TRACE_COUNTER.fetch_add(1, Ordering::SeqCst);
-            eprintln!("RANDOM_TRACE [{n}] next({bits}) -> {value}  seed=0x{:012x}", *state);
+            eprintln!(
+                "RANDOM_TRACE [{n}] next({bits}) -> {value}  seed=0x{:012x}",
+                *state
+            );
         }
         value
     }
@@ -627,7 +661,8 @@ impl std::fmt::Display for IndividualSpacings {
             .holder
             .iter()
             .filter_map(|(id, value)| {
-                property_value_to_string(id.as_str(), value).map(|serialized| format!("{id}:{serialized}"))
+                property_value_to_string(id.as_str(), value)
+                    .map(|serialized| format!("{id}:{serialized}"))
             })
             .collect::<Vec<_>>()
             .join(Self::SERIALIZED_OPTION_SEPARATOR);
@@ -717,7 +752,10 @@ mod enum_set_tests {
     };
 
     fn assert_enum_set_invariants<T: EnumSetType + std::fmt::Debug>() {
-        assert_eq!(std::mem::size_of::<EnumSet<T>>(), std::mem::size_of::<u64>());
+        assert_eq!(
+            std::mem::size_of::<EnumSet<T>>(),
+            std::mem::size_of::<u64>()
+        );
         let variants = T::variants();
         assert!(variants.len() <= 64);
         for (i, v) in variants.iter().enumerate() {

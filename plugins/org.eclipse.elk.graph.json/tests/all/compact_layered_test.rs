@@ -79,6 +79,19 @@ fn chain_graph() -> Value {
 }
 
 #[test]
+fn compact_disconnected_components_match_generic_byte_for_byte() {
+    assert_generic_matches_compact(json!({
+        "id": "root",
+        "layoutOptions": options(),
+        "children": (0..4).map(|id| json!({"id": id.to_string(), "width": 20, "height": 20})).collect::<Vec<_>>(),
+        "edges": [
+            json!({"id": "e0", "sources": ["0"], "targets": ["1"]}),
+            json!({"id": "e1", "sources": ["2"], "targets": ["3"]})
+        ]
+    }));
+}
+
+#[test]
 fn compact_diamond_matches_generic_byte_for_byte() {
     assert_generic_matches_compact(json!({
         "id": "root",
@@ -116,10 +129,19 @@ fn self_loops_match_generic_byte_for_byte() {
 }
 
 #[test]
-fn multiple_self_loops_match_generic_byte_for_byte() {
+fn self_loop_on_source_matches_generic_byte_for_byte() {
+    let mut graph = chain_graph();
+    graph["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "loop0", "sources": ["0"], "targets": ["0"]}));
+    assert_generic_matches_compact(graph);
+}
+
+#[test]
+fn multiple_self_loops_on_middle_match_generic_byte_for_byte() {
     let mut graph = chain_graph();
     graph["edges"].as_array_mut().unwrap().extend([
-        json!({"id": "loop0", "sources": ["0"], "targets": ["0"]}),
         json!({"id": "loop1a", "sources": ["1"], "targets": ["1"]}),
         json!({"id": "loop1b", "sources": ["1"], "targets": ["1"]}),
     ]);
@@ -197,6 +219,20 @@ fn layer_constraints_stay_on_the_generic_pipeline() {
     graph["children"][1]["layoutOptions"] =
         json!({"org.eclipse.elk.alg.layered.layering.layerChoiceConstraint": 1});
     assert_generic_only(graph);
+}
+
+#[test]
+fn mixed_compact_and_generic_components_match_generic_byte_for_byte() {
+    let mut graph = chain_graph();
+    graph["children"].as_array_mut().unwrap().extend([
+        json!({"id": "generic", "width": 20, "height": 20, "individualSpacings": {"elk.spacing.nodeNode": "100"}}),
+        json!({"id": "generic2", "width": 20, "height": 20}),
+    ]);
+    graph["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "genericEdge", "sources": ["generic"], "targets": ["generic2"]}));
+    assert_generic_matches_compact(graph);
 }
 
 #[test]

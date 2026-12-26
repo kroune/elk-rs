@@ -1,8 +1,8 @@
+use org_eclipse_elk_graph::org::eclipse::elk::graph::util::elk_mutex::Mutex;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
-use rustc_hash::{FxHashMap, FxHashSet};
-use org_eclipse_elk_graph::org::eclipse::elk::graph::util::elk_mutex::Mutex;
 
 use org_eclipse_elk_alg_common::org::eclipse::elk::alg::common::nodespacing::NodeLabelAndSizeCalculator;
 use org_eclipse_elk_core::org::eclipse::elk::core::math::KVector;
@@ -127,19 +127,57 @@ impl<'a> ElkGraphImporter<'a> {
             {
                 let graph_guard = lgraph.lock();
                 let node_count = graph_guard.layerless_nodes().len();
-                let edge_count: usize = graph_guard.layerless_nodes().iter().map(|n| {
-                    let ng = n.lock();
-                    ng.ports().iter().map(|p| {
-                        let pg = p.lock();
-                        pg.outgoing_edges().len()
-                    }).sum::<usize>()
-                }).sum();
-                let graph_id = elkgraph.borrow_mut().connectable().shape().graph_element()
-                    .identifier().unwrap_or("<no-id>").to_owned();
-                eprintln!("[compound-width] after_import: graph={} nodes={} edges={}", graph_id, node_count, edge_count);
+                let edge_count: usize = graph_guard
+                    .layerless_nodes()
+                    .iter()
+                    .map(|n| {
+                        let ng = n.lock();
+                        ng.ports()
+                            .iter()
+                            .map(|p| {
+                                let pg = p.lock();
+                                pg.outgoing_edges().len()
+                            })
+                            .sum::<usize>()
+                    })
+                    .sum();
+                let graph_id = elkgraph
+                    .borrow_mut()
+                    .connectable()
+                    .shape()
+                    .graph_element()
+                    .identifier()
+                    .unwrap_or("<no-id>")
+                    .to_owned();
+                eprintln!(
+                    "[compound-width] after_import: graph={} nodes={} edges={}",
+                    graph_id, node_count, edge_count
+                );
             }
         }
 
+        if crate::org::eclipse::elk::alg::layered::compact::positions_output_enabled() {
+            let mut output_nodes = FxHashMap::default();
+            for node in lgraph.lock().layerless_nodes() {
+                let origin = node.lock().get_property(InternalProperties::ORIGIN);
+                if let Some(Origin::ElkNode(id)) = origin {
+                    if let Some(output_node) = self.origin_store.get_node(id) {
+                        if let Some(output_index) =
+                            crate::org::eclipse::elk::alg::layered::compact::positions_output_index(
+                                &output_node,
+                            )
+                        {
+                            output_nodes.insert(Arc::as_ptr(node) as usize, output_index);
+                        }
+                    }
+                }
+            }
+            crate::org::eclipse::elk::alg::layered::compact::set_positions_output_nodes(
+                output_nodes,
+            );
+            self.origin_store.retain_self_loops();
+            crate::org::eclipse::elk::alg::layered::compact::clear_uncontained_edges();
+        }
         lgraph
     }
 
@@ -227,7 +265,9 @@ impl<'a> ElkGraphImporter<'a> {
             if child_needs_model_order {
                 self.set_element_model_order_for_node(&child, *model_order_index);
                 *model_order_index += 1;
-                if self.has_graph_property(&child, LayeredOptions::GROUP_MODEL_ORDER_CYCLE_BREAKING_ID) {
+                if self
+                    .has_graph_property(&child, LayeredOptions::GROUP_MODEL_ORDER_CYCLE_BREAKING_ID)
+                {
                     if let Some(group_id) = self
                         .graph_property(&child, LayeredOptions::GROUP_MODEL_ORDER_CYCLE_BREAKING_ID)
                     {
@@ -369,9 +409,7 @@ impl<'a> ElkGraphImporter<'a> {
                     .get_property(LayeredOptions::CYCLE_BREAKING_STRATEGY)
                     .unwrap_or(CycleBreakingStrategy::Greedy),
                 graph_guard
-                    .get_property(
-                        LayeredOptions::GROUP_MODEL_ORDER_CB_GROUP_ORDER_STRATEGY,
-                    )
+                    .get_property(LayeredOptions::GROUP_MODEL_ORDER_CB_GROUP_ORDER_STRATEGY)
                     .unwrap_or(GroupOrderStrategy::OnlyWithinGroup),
                 graph_guard
                     .get_property(LayeredOptions::CONSIDER_MODEL_ORDER_STRATEGY)
@@ -1056,7 +1094,9 @@ impl<'a> ElkGraphImporter<'a> {
                 is_hypernode,
             )
         };
-        if !node_is_hierarchical && check_inside_self_loops && self.has_inside_self_loop_edge(elknode)
+        if !node_is_hierarchical
+            && check_inside_self_loops
+            && self.has_inside_self_loop_edge(elknode)
         {
             lnode
                 .lock()
@@ -1225,8 +1265,7 @@ impl<'a> ElkGraphImporter<'a> {
         // Initialize port side, border offset, ratio, and anchor (Java: LGraphUtil.initializePort)
         LGraphUtil::initialize_port(&lport, port_constraints, layout_direction, anchor);
 
-        let port_side = lport
-            .lock().side();
+        let port_side = lport.lock().side();
         match layout_direction {
             Direction::Left | Direction::Right => {
                 if port_side == PortSide::North || port_side == PortSide::South {
@@ -1234,9 +1273,10 @@ impl<'a> ElkGraphImporter<'a> {
                 }
             }
             Direction::Up | Direction::Down
-                if (port_side == PortSide::East || port_side == PortSide::West) => {
-                    graph_properties.insert(GraphProperties::NorthSouthPorts);
-                }
+                if (port_side == PortSide::East || port_side == PortSide::West) =>
+            {
+                graph_properties.insert(GraphProperties::NorthSouthPorts);
+            }
             _ => {}
         }
 
@@ -1272,10 +1312,8 @@ impl<'a> ElkGraphImporter<'a> {
         check_edge_validity(elkedge);
         let (sources, targets, properties, labels, edge_id, edge_section) = {
             let mut edge_mut = elkedge.borrow_mut();
-            let sources: Vec<ElkConnectableShapeRef> =
-                edge_mut.sources_ro().iter().collect();
-            let targets: Vec<ElkConnectableShapeRef> =
-                edge_mut.targets_ro().iter().collect();
+            let sources: Vec<ElkConnectableShapeRef> = edge_mut.sources_ro().iter().collect();
+            let targets: Vec<ElkConnectableShapeRef> = edge_mut.targets_ro().iter().collect();
             let props = edge_mut.element().properties().clone();
             let labels: Vec<ElkLabelRef> = edge_mut.element().labels().iter().cloned().collect();
             let edge_id = edge_mut
@@ -1415,7 +1453,8 @@ impl<'a> ElkGraphImporter<'a> {
 
         let mut graph_properties = {
             let graph_guard = lgraph.lock();
-            graph_guard.get_property(InternalProperties::GRAPH_PROPERTIES)
+            graph_guard
+                .get_property(InternalProperties::GRAPH_PROPERTIES)
                 .unwrap_or_else(EnumSet::none_of)
         };
 
@@ -1432,14 +1471,19 @@ impl<'a> ElkGraphImporter<'a> {
             let edge_guard = ledge.lock();
             let source_counts = edge_guard.source().map(|source| {
                 let port_guard = source.lock();
-                (port_guard.incoming_edges().len(), port_guard.outgoing_edges().len())
+                (
+                    port_guard.incoming_edges().len(),
+                    port_guard.outgoing_edges().len(),
+                )
             });
             let target_counts = edge_guard.target().map(|target| {
                 let port_guard = target.lock();
-                (port_guard.incoming_edges().len(), port_guard.outgoing_edges().len())
+                (
+                    port_guard.incoming_edges().len(),
+                    port_guard.outgoing_edges().len(),
+                )
             });
-            source_counts
-                .is_some_and(|(inc, out)| inc > 1 || out > 1)
+            source_counts.is_some_and(|(inc, out)| inc > 1 || out > 1)
                 || target_counts.is_some_and(|(inc, out)| inc > 1 || out > 1)
         };
         if is_hyperedge {
@@ -1490,7 +1534,8 @@ impl<'a> ElkGraphImporter<'a> {
                 let llabel = self.transform_label(&label);
                 let placement = {
                     let label_guard = llabel.lock();
-                    label_guard.get_property(LayeredOptions::EDGE_LABELS_PLACEMENT)
+                    label_guard
+                        .get_property(LayeredOptions::EDGE_LABELS_PLACEMENT)
                         .unwrap_or(EdgeLabelPlacement::Center)
                 };
                 match placement {
@@ -1519,7 +1564,10 @@ impl<'a> ElkGraphImporter<'a> {
                     top_level_elkgraph,
                     top_level_lgraph,
                 );
-                edge_guard.set_property(InternalProperties::COORDINATE_SYSTEM_ORIGIN, coord_origin.as_ref().map(Arc::downgrade));
+                edge_guard.set_property(
+                    InternalProperties::COORDINATE_SYSTEM_ORIGIN,
+                    coord_origin.as_ref().map(Arc::downgrade),
+                );
             }
         };
 
@@ -1592,8 +1640,7 @@ impl<'a> ElkGraphImporter<'a> {
             .origin_store
             .get_id(&ElkGraphElementRef::Node(origin.clone()))?;
         let lnode = self.node_map.get(&origin_id)?;
-        lnode
-            .lock().nested_graph()
+        lnode.lock().nested_graph()
     }
 
     fn transform_label(&mut self, elklabel: &ElkLabelRef) -> LLabelRef {
@@ -1695,7 +1742,8 @@ impl<'a> ElkGraphImporter<'a> {
         let direction = LGraphUtil::get_direction(lgraph);
         let port_constraints = {
             let graph_guard = lgraph.lock();
-            graph_guard.get_property(LayeredOptions::PORT_CONSTRAINTS)
+            graph_guard
+                .get_property(LayeredOptions::PORT_CONSTRAINTS)
                 .unwrap_or(PortConstraints::Undefined)
         };
 

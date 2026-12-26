@@ -89,7 +89,24 @@ impl IGraphLayoutEngine for LayeredLayoutProvider {
         }
 
         if !progress_monitor.is_canceled() {
-            transformer.apply_layout(&layered_graph);
+            if crate::org::eclipse::elk::alg::layered::compact::positions_model_released() {
+                if !crate::org::eclipse::elk::alg::layered::compact::positions_component_compact()
+                    && !crate::org::eclipse::elk::alg::layered::compact::append_generic_positions(
+                        &layered_graph,
+                    )
+                {
+                    return;
+                }
+                crate::org::eclipse::elk::alg::layered::compact::apply_positions_output(
+                    &layered_graph,
+                );
+            } else if crate::org::eclipse::elk::alg::layered::compact::positions_output_ready() {
+                crate::org::eclipse::elk::alg::layered::compact::apply_positions_output(
+                    &layered_graph,
+                );
+            } else {
+                transformer.apply_layout(&layered_graph);
+            }
         }
     }
 }

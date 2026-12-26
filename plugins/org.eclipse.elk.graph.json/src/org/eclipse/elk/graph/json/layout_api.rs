@@ -448,9 +448,18 @@ fn reference_apply_global_options_recursive(element: &mut Value, global_opts: &M
     }
 }
 
+#[cfg(feature = "mimalloc-alloc")]
+fn release_free_memory() {
+    unsafe { libmimalloc_sys::mi_collect(true) }
+}
+
+#[cfg(not(feature = "mimalloc-alloc"))]
+fn release_free_memory() {}
+
 fn layout_imported_graph(
     shared: &Rc<RefCell<Value>>,
     defaults: &Rc<GlobalOptions>,
+    positions_input_json: Option<&str>,
 ) -> Result<
     (
         JsonImporter,
@@ -466,16 +475,54 @@ fn layout_imported_graph(
         importer.release_import_scratch();
         Ok::<_, String>((importer, root))
     };
-    let (importer, root) = import()?;
+    let (mut importer, root) = import()?;
+    let positions_prepared = if positions_input_json.is_some() {
+        let prepared = importer
+            .prepare_positions_model(&root)
+            .map_err(|err| err.to_string())?;
+        if prepared {
+            org_eclipse_elk_alg_layered::org::eclipse::elk::alg::layered::compact::set_uncontained_edges(
+                importer.uncontained_edges(),
+            );
+            org_eclipse_elk_alg_layered::org::eclipse::elk::alg::layered::compact::enable_positions_output();
+            shared.borrow_mut().take();
+            release_free_memory();
+        }
+        prepared
+    } else {
+        false
+    };
     let mut engine = RecursiveGraphLayoutEngine::new();
     ElkLayered::reset_trace_step_counter();
-    if engine.layout_private_graph(&root) != PrivateGraphLayout::RetrySequentially {
+    let outcome = engine.layout_private_graph(&root);
+    let force_generic = positions_prepared
+        && org_eclipse_elk_alg_layered::org::eclipse::elk::alg::layered::compact::positions_model_released()
+        && !org_eclipse_elk_alg_layered::org::eclipse::elk::alg::layered::compact::positions_output_completed();
+    if outcome != PrivateGraphLayout::RetrySequentially && !force_generic {
+        org_eclipse_elk_alg_layered::org::eclipse::elk::alg::layered::compact::finish_positions_layout();
         return Ok((importer, root));
     }
-    // Restore depth-first exception order when multiple branches are invalid.
+    // Restore depth-first exception order when multiple branches are invalid, or
+    // restore the input model when an unsupported graph used the early release.
     drop((importer, root));
+    org_eclipse_elk_alg_layered::org::eclipse::elk::alg::layered::compact::clear_positions_output();
+    if positions_prepared {
+        let input_value: Value = serde_json::from_str(
+            positions_input_json.expect("positions input is present when prepared"),
+        )
+        .map_err(|err| format!("Failed to parse graph JSON for layout retry: {err}"))?;
+        *shared.borrow_mut() = input_value;
+    }
+    if force_generic {
+        std::env::set_var("ELK_DISABLE_COMPACT_LAYOUT", "1");
+    }
     let (importer, root) = import()?;
     engine.layout(&root, &mut BasicProgressMonitor::new());
+    if force_generic {
+        std::env::remove_var("ELK_DISABLE_COMPACT_LAYOUT");
+    }
+    org_eclipse_elk_alg_layered::org::eclipse::elk::alg::layered::compact::finish_positions_layout(
+    );
     Ok((importer, root))
 }
 
@@ -543,7 +590,7 @@ fn layout_json_value_into(
 ) -> Result<(), String> {
     let defaults = Rc::new(GlobalOptions::parse(options_json)?);
     let shared = Rc::new(RefCell::new(input_value));
-    let (mut importer, root) = layout_imported_graph(&shared, &defaults)?;
+    let (mut importer, root) = layout_imported_graph(&shared, &defaults, None)?;
 
     if defaults.is_empty()
         && importer
@@ -567,6 +614,14 @@ fn layout_json_value_into(
     Ok(())
 }
 
+struct PositionsOutputGuard;
+
+impl Drop for PositionsOutputGuard {
+    fn drop(&mut self) {
+        org_eclipse_elk_alg_layered::org::eclipse::elk::alg::layered::compact::clear_positions_output();
+    }
+}
+
 /// Run the same layout as [`layout_json_into`], but serialize only the root
 /// children's `id`, `x`, and `y` fields. This is intended for direct-edge
 /// renderers that do not need edge routes or other graph JSON.
@@ -577,6 +632,7 @@ pub fn layout_positions_json_into(
 ) -> Result<(), String> {
     ensure_initialized();
     out.clear();
+    let _positions_guard = PositionsOutputGuard;
     catch_layout(|| {
         let input_value: Value = match serde_json::from_str(graph_json) {
             Ok(value) => value,
@@ -601,7 +657,8 @@ pub fn layout_positions_json_into(
         };
         let defaults = Rc::new(GlobalOptions::parse(options_json)?);
         let shared = Rc::new(RefCell::new(input_value));
-        let (mut importer, root) = layout_imported_graph(&shared, &defaults)?;
+        let positions_input_json = defaults.is_empty().then_some(graph_json);
+        let (mut importer, root) = layout_imported_graph(&shared, &defaults, positions_input_json)?;
         if defaults.is_empty()
             && importer
                 .try_transfer_and_serialize_positions_into(&root, out)
@@ -719,7 +776,7 @@ pub fn layout_value(input_value: Value, options_json: &str) -> Result<Value, Str
     catch_layout(|| {
         let defaults = Rc::new(GlobalOptions::parse(options_json)?);
         let shared = Rc::new(RefCell::new(input_value));
-        let (mut importer, root) = layout_imported_graph(&shared, &defaults)?;
+        let (mut importer, root) = layout_imported_graph(&shared, &defaults, None)?;
 
         // Transfer reads some raw option spellings as well as preserving the
         // complete input JSON. Restore exactly the old merged representation,
@@ -1343,6 +1400,32 @@ mod tests {
             assert_eq!(position["x"], child["x"]);
             assert_eq!(position["y"], child["y"]);
         }
+    }
+
+    #[test]
+    fn positions_model_releases_importer_dom_before_output() {
+        let graph = json!({
+            "id":"root",
+            "children":[
+                {"id":"a","width":30.1,"height":20.3},
+                {"id":"b","width":40.5,"height":25.25}
+            ],
+            "edges":[{"id":"ab","sources":["a"],"targets":["b"]}]
+        });
+        let mut importer = JsonImporter::new();
+        let root = importer
+            .transform_shared(Rc::new(RefCell::new(graph)))
+            .unwrap();
+        importer.release_import_scratch();
+        assert!(importer.prepare_positions_model(&root).unwrap());
+        assert!(importer.input_model().is_none());
+        let mut out = Vec::new();
+        assert!(importer
+            .try_transfer_and_serialize_positions_into(&root, &mut out)
+            .unwrap());
+        let positions: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(positions[0]["id"], "a");
+        assert_eq!(positions[1]["id"], "b");
     }
 
     #[test]

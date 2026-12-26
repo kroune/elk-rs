@@ -28,7 +28,8 @@ zmij = "1"
 json5 = "0.4"
 rustc-hash = "2"
 mimalloc = { version = "0.1", optional = true }
+libmimalloc-sys = { version = "0.1", optional = true, features = ["extended"] }
 
 [features]
 default = []
-mimalloc-alloc = ["mimalloc"]
+mimalloc-alloc = ["mimalloc", "libmimalloc-sys"]
